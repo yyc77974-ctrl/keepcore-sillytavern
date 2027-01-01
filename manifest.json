@@ -1,1 +1,12 @@
-{"author":"Keepcore Memory","auto_update":false,"css":"style.css","dependencies":[],"display_name":"Keepcore Memory","generate_interceptor":"keepcoreMemoryInterceptor","homePage":"https://github.com/yyc77974-ctrl/keepcore-sillytavern","hooks":{"activate":"onActivate","clean":"onClean","disable":"onDisable"},"js":"index.js","loading_order":50,"optional":[],"requires":[],"version":"0.1.0"}
+{
+  "display_name": "Keepcore Memory (Local RP)",
+  "loading_order": 50,
+  "requires": [],
+  "optional": [],
+  "js": "index.js",
+  "css": "style.css",
+  "author": "Keepcore Memory",
+  "version": "1.7.5-st",
+  "homePage": "https://github.com/yyc77974-ctrl/keepcore-sillytavern",
+  "auto_update": false
+}
