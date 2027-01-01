@@ -1,27 +1,26 @@
-.keepcore-settings .inline-drawer-content {
-    display: flex;
-    flex-direction: column;
-    gap: 8px;
+/* Keepcore Memory SillyTavern Extension — minimal dark-theme styles */
+.kc-settings .kc-row {
+  display: flex;
+  gap: 8px;
+  align-items: center;
+  margin-bottom: 6px;
 }
-
-.keepcore-settings label {
-    display: flex;
-    flex-direction: column;
-    gap: 4px;
+.kc-settings .kc-row label {
+  min-width: 110px;
+  font-size: 0.9em;
+  opacity: 0.9;
 }
-
-.keepcore-settings .checkbox_label {
-    flex-direction: row;
-    align-items: center;
+.kc-settings .kc-row input[type="text"],
+.kc-settings .kc-row input[type="password"],
+.kc-settings .kc-row input[type="number"] {
+  flex: 1;
 }
-
-.keepcore-stats {
-    opacity: 0.8;
-    font-size: 0.9em;
+.kc-status {
+  font-size: 0.85em;
+  padding: 4px 8px;
+  border-radius: 6px;
+  margin-top: 6px;
+  background: rgba(255, 255, 255, 0.06);
 }
-
-.keepcore-buttons {
-    display: flex;
-    flex-wrap: wrap;
-    gap: 6px;
-}
+.kc-status.ok { color: #6ee7b7; }
+.kc-status.err { color: #fca5a5; }
