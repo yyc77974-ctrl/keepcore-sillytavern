@@ -5,9 +5,9 @@
 Long chats make characters forget, mix up personas, and attribute your
 friend's address to you. This extension is built to fix exactly that.
 
-## Version 1.7.5-st: local bridge edition
+## Version 1.7.6-st: local bridge edition
 
-This version talks to the **Keepcore Memory 1.7.5 local bridge** running
+This version talks to the **Keepcore Memory 1.7.6 local bridge** running
 on your own machine (SQLite storage, `http://127.0.0.1:8765`). It is no
 longer the standalone browser-only build: you need the Keepcore Memory
 full edition backend running locally. The full edition is a one-time
@@ -30,7 +30,7 @@ What the bridge edition adds:
 
 1. Install this extension from URL in SillyTavern:
    `https://github.com/yyc77974-ctrl/keepcore-sillytavern`
-2. Start the Keepcore Memory 1.7.5 local bridge (one-click
+2. Start the Keepcore Memory 1.7.6 local bridge (one-click
    `start_keepcore_st.bat` in the full edition package) and copy the
    printed Write / SillyTavern Token.
 3. In the extension drawer, confirm the Bridge URL
@@ -46,3 +46,5 @@ fear of the dark.
 
 Extension code: MIT. The Keepcore Memory full edition backend is sold
 under a separate commercial license.
+
+1.7.6: automatic correction supersede, rollback revives replaced values, export preserves isolation/pins, same fact across characters no longer collides. Full version 1241 tests, USD 4.99 one-time.
