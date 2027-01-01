@@ -1,0 +1,27 @@
+.keepcore-settings .inline-drawer-content {
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+}
+
+.keepcore-settings label {
+    display: flex;
+    flex-direction: column;
+    gap: 4px;
+}
+
+.keepcore-settings .checkbox_label {
+    flex-direction: row;
+    align-items: center;
+}
+
+.keepcore-stats {
+    opacity: 0.8;
+    font-size: 0.9em;
+}
+
+.keepcore-buttons {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 6px;
+}
