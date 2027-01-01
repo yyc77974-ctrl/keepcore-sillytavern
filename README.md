@@ -1,61 +1,107 @@
 # Keepcore Memory for SillyTavern
 
-聊久了角色忘事、串人设、把朋友的住址安到你头上——这个扩展就是治这个的。
+[中文说明](README.zh-CN.md)
 
-它自动把对话存成本地记忆，按角色隔离；每次生成前，把和你最新一句话真正相关的旧事挑出来塞回上下文。没明显相关的，就什么都不塞，不硬编。数据全在你浏览器本地（IndexedDB），不用服务器、不用 API key。
+Long chats make characters forget, mix up personas, and attribute your
+friend's address to you. This extension is built to fix exactly that.
 
-## 一键安装
+It automatically stores your conversation as local memories, isolated per
+character. Before each generation, it picks the past messages actually
+relevant to your latest message and injects them into the context. If
+nothing clearly matches, it injects nothing instead of making something up.
+All data stays in your browser (IndexedDB). No server, no API key.
 
-在 SillyTavern 里打开扩展管理 → Install extension from URL，粘贴：
+## Install
+
+In SillyTavern, open the Extensions panel → Install extension from URL, and paste:
 
 https://github.com/yyc77974-ctrl/keepcore-sillytavern
 
-装完刷新页面，在扩展设置里能看到 **Keepcore Memory** 抽屉就是成功了。
+Refresh the page. If you see the **Keepcore Memory** drawer in extension
+settings, it worked.
 
-手动装也行：把本仓库下载下来，整个文件夹放进 `data/<你的用户名>/extensions/`，重启 SillyTavern。
+Manual install also works: download this repository and put the whole folder
+into `data/<your-username>/extensions/`, then restart SillyTavern.
 
-## 它具体干什么
+## What it does
 
-- **自动记**：你和角色发的消息自动存，按角色（或群聊）隔离，换角色就换记忆，不串。
-- **生成前召回**：按你最新一句话做中英双语词法匹配（中文单字+二字组、英文词形归一、IDF 加权），最相关的几条注入上下文。
-- **证据门**：没有明显匹配就不注入；只有一个字眼重合不算数；“我朋友住广州”不会被拿来回答“我住哪”。
-- **改口压旧话**：新说法排在旧说法前面，带“搬到 / 现在 / 不再”这类更新标记的权重更高——“我搬到深圳了”压得住“我住北京”。
-- **情绪标记 + 按天导出**：每条记忆带基础情绪标签，可导出 JSON（和 Keepcore Lite 互通），也能导入、按角色清空。
+- **Automatic capture**: messages from you and the character are stored
+  automatically, isolated per character (or group chat). Switch character,
+  switch memory — no cross-talk.
+- **Recall before generation**: bilingual lexical matching against your
+  latest message (Chinese unigrams + bigrams, English stemming, IDF
+  weighting); the most relevant memories are injected into context.
+- **Evidence gate**: no clear match, no injection. A single overlapping
+  word is not enough, and "my friend lives in Guangzhou" will not be used
+  to answer "where do I live".
+- **Corrections outrank stale facts**: newer statements rank above older
+  ones, and update markers ("moved to", "now", "no longer") get extra
+  weight — "I moved to Shenzhen" beats "I live in Beijing".
+- **Emotion tags + export**: each memory carries a basic emotion tag.
+  Export/import as JSON (compatible with Keepcore Lite), clear per character.
 
-## 实测（不吹）
+## Tested (no hype)
 
-真 SillyTavern 1.20.2 + 自带角色 Seraphina，200 轮虚构对话后问 20 道记忆题，对 19 道。唯一半对：怕打雷答成了怕黑。改口（搬家、换口味）和朋友地址不串话都测过。
+Tested in a real SillyTavern instance with the bundled character Seraphina:
+after 200 turns of fictional conversation, 19 of 20 memory questions were
+answered correctly. The one half-miss: "afraid of thunder" came back as
+"afraid of the dark". Corrections (moving house, changing tastes) and
+friend-address attribution were specifically tested.
 
-这是单角色、虚构剧情的小样本，不是公开基准，口径就这么大。
+This is a single-character, fictional-scenario small sample, not a public
+benchmark. That is the size of the claim.
 
-## 诚实短板
+A separate 3,000-turn simulated-host run stored ~5,962 memories with all
+recall checkpoints passing; recall latency was ~333 ms at ~5,900 memories.
+That run was simulated, not a real SillyTavern session, and is labeled as such.
 
-- 召回是词法的，不是语义的：换个说法、一个关键词都不重合，就召不回来（有个小同义词表，救不了全部）。
-- 每条消息原样存（截断 4000 字），免费版没有 LLM 摘要提炼。
-- 改/删聊天消息不会回头改已存记忆，要改用导出→编辑→导入，或清空该角色。
-- 记忆存浏览器里，清站点数据会一起清掉，重要数据记得导出备份。
+## Honest limitations
 
-## 什么时候才需要完整版
+- Recall is lexical, not semantic: rephrase with zero keyword overlap and
+  it will not be found (there is a small synonym table; it does not save
+  everything).
+- Messages are stored verbatim (truncated at 4,000 characters). The free
+  edition has no LLM summarization.
+- Editing or deleting chat messages does not retroactively change stored
+  memories. Use export → edit → import, or clear the character.
+- Memories live in your browser. Clearing site data clears them too —
+  export backups of anything important.
 
-免费版够日常聊。出现下面情况再考虑花钱，不出现就别花冤枉钱：
+## When would you need the paid edition?
 
-- 记忆上万条、召回开始变慢，想要索引检索；
-- 多人格/多角色混跑，怕串话，想要信任分级和归因过滤；
-- 想要向量语义召回（换说法也能找回来）；
-- 想接进自己的应用，想要 MCP / CLI / 可视化面板、原话溯源和纠错历史。
+The free edition is enough for everyday chatting. Consider paying only if:
 
-完整版通过扩展设置里的 Backend URL 接入（指向你自己机器上跑的完整版服务，召回失败自动退回本地免费版）。购买入口在 Lite 仓库：https://github.com/yyc77974-ctrl/keepcore-memory-lite
+- your memories grow past ~10k entries and recall starts to feel slow,
+  and you want indexed retrieval;
+- you run multiple personas/characters and want trust grading and
+  attribution filtering against cross-talk;
+- you want vector semantic recall (find it even when rephrased);
+- you want to plug memory into your own app via MCP / CLI / a visual
+  dashboard, with verbatim provenance and correction history.
 
-## 设置
+Disclosure: this extension is free and fully functional on its own. The
+paid full edition of Keepcore Memory is a separate product by the same
+author. It connects through the optional Backend URL setting (pointing at
+a full-edition service running on your own machine; on failure the
+extension falls back to the local free edition automatically). Purchase
+link is in the Lite repository:
+https://github.com/yyc77974-ctrl/keepcore-memory-lite
 
-扩展面板 → Keepcore Memory：总开关、是否存用户/角色消息、召回条数（默认 5）、注入深度（默认 4）、Backend URL/token（可选，默认空）。
+## Settings
 
-斜杠命令（视 ST 版本支持）：`/keepcore-recall <问题>`、`/keepcore-stats`。
+Extensions panel → Keepcore Memory: master switch, store user/character
+messages toggles, recall count (default 5), injection depth (default 4),
+Backend URL/token (optional, empty by default).
 
-## 隐私
+Slash commands (depending on SillyTavern version support):
+`/keepcore-recall <query>`, `/keepcore-stats`.
 
-免费版数据不出浏览器。填了 Backend URL 后，消息会发到那个服务器——只填你自己信任的（通常是本机 127.0.0.1）。
+## Privacy
+
+The free edition never sends data out of your browser. If you fill in a
+Backend URL, messages are sent to that server — only fill in one you trust
+(usually your own 127.0.0.1).
 
 ## License
 
-MIT。免费版逻辑源自 Keepcore Memory Lite（同为 MIT）。
+MIT. The free-edition logic comes from Keepcore Memory Lite (also MIT).
