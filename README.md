@@ -55,6 +55,9 @@ A separate 3,000-turn simulated-host run stored ~5,962 memories with all
 recall checkpoints passing; recall latency was ~333 ms at ~5,900 memories.
 That run was simulated, not a real SillyTavern session, and is labeled as such.
 
+
+![Recall test after 200 turns](docs/recall-test-200rounds.png)
+
 ## Honest limitations
 
 - Recall is lexical, not semantic: rephrase with zero keyword overlap and
