@@ -25,6 +25,15 @@ per-character/group sharing until you switch it in Settings. Bare follow-ups
 2. Reload and check **Keepcore Memory** is enabled.
 3. Just chat. Memories store and inject automatically.
 
+
+## Free extra: companion report card
+
+[**酒馆回忆 · SillyTavern companion report**](https://yyc77974-ctrl.github.io/keepcore-sillytavern/companion/) — drop in an exported
+SillyTavern chat (`.jsonl`) and get a shareable 1080×1440 card: how long you
+have talked, late-night share, catchphrases, laughter count. It runs entirely
+in your browser; the chat file is never uploaded. No install needed, and a
+built-in fictional demo works without any file.
+
 ## Tested
 
 200-round-scale long chat, 20 memory questions (corrections / cross-person / unrelated). v1.8.1 scored **17/20** in a real SillyTavern; v1.8.5 re-ran the same card in a real SillyTavern 1.20.2 (injection-level grading, no LLM judge): **20/20**. The same card also scores 20/20 in an offline injection replay (`tests/pressure-card.test.mjs`).
