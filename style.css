@@ -51,3 +51,38 @@
 }
 .kc-status.ok { color: #6ee7b7; }
 .kc-status.err { color: #fca5a5; }
+
+/* Local memory list (1.8.3) */
+.keepcore-memory-head {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin-top: 4px;
+}
+.keepcore-memory-head input { flex: 1; }
+.keepcore-list {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  max-height: 260px;
+  overflow-y: auto;
+  padding-right: 4px;
+}
+.keepcore-item {
+  border: 1px solid rgba(255, 255, 255, 0.1);
+  border-radius: 6px;
+  padding: 5px 7px;
+  background: rgba(255, 255, 255, 0.03);
+}
+.keepcore-item-text { font-size: 0.9em; overflow-wrap: anywhere; }
+.keepcore-item-meta {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 0.78em;
+  opacity: 0.75;
+  margin-top: 3px;
+}
+.keepcore-item-del { margin-left: auto; font-size: 0.85em; padding: 1px 8px; }
+.keepcore-retired { opacity: 0.55; }
+.keepcore-empty { opacity: 0.6; font-size: 0.85em; padding: 4px 0; }

@@ -39,6 +39,12 @@ const DEFAULT_SETTINGS = Object.freeze({
     mode: 'local',
     storeUser: true,
     storeCharacter: true,
+    // 'chat' = recall only sees the current chat (default for new
+    // installs, so different roleplay stories cannot bleed into each
+    // other). 'character' = every chat of this character/group shares
+    // memory (the pre-1.8.4 behaviour; upgraded installs keep it
+    // until they switch). Kept as a setting because both are useful.
+    scope: 'chat',
     recallLimit: 5,
     injectionDepth: 4,
     minScore: 0.5,
@@ -68,6 +74,8 @@ function ctx() { return SillyTavern.getContext(); }
  */
 export function normalizeSettings(stored, legacy) {
     const out = {};
+    const hasSavedSettings = [stored, legacy].some(v =>
+        v && typeof v === 'object' && Object.keys(v).length > 0);
     if (legacy && typeof legacy === 'object') {
         for (const [k, v] of Object.entries(legacy)) if (v !== undefined) out[k] = v;
         if (legacy.backendUrl && !out.baseUrl) out.baseUrl = legacy.backendUrl;
@@ -84,8 +92,15 @@ export function normalizeSettings(stored, legacy) {
     if (out.mode !== 'local' && out.mode !== 'bridge') {
         out.mode = out.token ? 'bridge' : 'local';
     }
+    if (out.scope === undefined) out.scope = hasSavedSettings ? 'character' : 'chat';
     for (const [k, v] of Object.entries(DEFAULT_SETTINGS)) {
         if (out[k] === undefined) out[k] = v;
+    }
+    if (out.scope !== 'chat' && out.scope !== 'character') {
+        // Installations that already had settings (from 1.8.3 or earlier)
+        // keep their historical shared-by-character behaviour. A fresh
+        // install starts safely: memory belongs to this chat only.
+        out.scope = hasSavedSettings ? 'character' : 'chat';
     }
     return out;
 }
@@ -132,6 +147,12 @@ const SYNONYMS = {
     '曾经': ['以前', '原来'],
     '喝': ['饮'],
     '吃': ['食'],
+    // "What colour is X?" — the memory usually stores the colour as part
+    // of a noun ("橘猫" = orange cat) rather than the word "colour".
+    '颜色': ['红', '橙', '橘', '黄', '绿', '青', '蓝', '紫', '黑', '白', '灰', '粉', '棕', '褐', '金', '银'],
+    '色': ['红', '橙', '橘', '黄', '绿', '青', '蓝', '紫', '黑', '白', '灰', '粉', '棕', '褐', '金', '银'],
+    'color': ['red', 'orange', 'yellow', 'green', 'blue', 'purple', 'black', 'white', 'grey', 'gray', 'pink', 'brown'],
+    'colour': ['red', 'orange', 'yellow', 'green', 'blue', 'purple', 'black', 'white', 'grey', 'gray', 'pink', 'brown'],
     'prefer': ['like', 'love', '喜欢'],
     'live': ['lives', 'home', '住'],
     'work': ['job', '工作'],
@@ -316,11 +337,19 @@ export function recallFrom(records, query, limit = 5, minScore = 0.5) {
         const coverage = meaningful.size ? meaningfulMatched.length / meaningful.size : 0;
         const topicalMeaningful = meaningfulMatched.filter(t =>
             !TEMPORAL_TOKENS.has(t) && !GENERIC_UNIGRAMS.has(t));
+        // A synonym match (e.g. 橘 from 橘猫 via 颜色) plus one real query
+        // term ("猫") is topical evidence even though both are short.
+        const synonymTopical = [...matched].filter(t => !meaningful.has(t)
+            && !TEMPORAL_TOKENS.has(t) && !GENERIC_UNIGRAMS.has(t));
+        const synergyOk = synonymTopical.length > 0 && topicalMeaningful.length >= 1;
         const multiTokenOk = topicalMeaningful.length >= 2;
         const singleCharOk = meaningful.size <= 2 && coverage >= 0.5
             && topical.some(t => [...t].length === 1 && !STOP.has(t));
-        if (!strong && !multiTokenOk && !singleCharOk) return;
-        if (!strong && !multiTokenOk && coverage < 0.5) return;
+        if (!strong && !multiTokenOk && !singleCharOk && !synergyOk) return;
+        // A very long, specific question matching only a generic fragment
+        // ("量子计算机纠错码原理" vs "计算机专业") is not evidence.
+        if (meaningful.size >= 18 && coverage < 0.3) return;
+        if (!strong && !multiTokenOk && !synergyOk && coverage < 0.5) return;
         const recency = records.length > 1 ? idx / (records.length - 1) : 1;
         let factor = (0.7 + 0.6 * (row.importance ?? 0.5)) * (0.8 + 0.45 * recency);
         // Covering more of the query's meaningful tokens ranks up;
@@ -338,6 +367,48 @@ export function recallFrom(records, query, limit = 5, minScore = 0.5) {
     });
     scored.sort((a, b) => b.score - a.score || b._idx - a._idx);
     return scored.slice(0, limit).map(({ _idx, ...rest }) => rest);
+}
+
+/**
+ * Bare follow-ups ("继续", "然后呢？", "tell me more") carry no topic
+ * words of their own. Only for those (never for a normal question that
+ * simply found nothing) we may look at earlier user messages.
+ */
+export function isFollowUpQuery(query) {
+    const t = String(query || '').trim().toLowerCase()
+        .replace(/[\s,，。.!！?？~～…、]+/g, '');
+    if (!t) return true;
+    if (t.length <= 16 && /^(?:继续|接着|然后|后来|还有|展开|详细|再说|多说|多讲|再讲)/.test(t)) return true;
+    return /^(?:continue|goon|andthen|whatnext|tellmemore|more)$/.test(t);
+}
+
+/**
+ * The current query first, then up to three earlier user messages.
+ * For a topic-bearing query this is just [query], so "no match → no
+ * injection" keeps working.
+ */
+export function followUpQueries(query, chat) {
+    const first = String(query ?? '');
+    const queries = [first];
+    if (!isFollowUpQuery(first) || !Array.isArray(chat)) return queries;
+    for (let i = chat.length - 1; i >= 0; i--) {
+        const m = chat[i];
+        if (!m?.is_user || typeof m.mes !== 'string') continue;
+        const text = m.mes.trim();
+        if (!text || queries.includes(text)) continue;
+        queries.push(text);
+        if (queries.length >= 4) break;
+    }
+    return queries;
+}
+
+/** recallFrom over the candidate queries in order, stopping at the first hit. */
+export function recallWithFollowUps(records, query, chat, limit = 5, minScore = 0.5) {
+    for (const q of followUpQueries(query, chat)) {
+        const hits = recallFrom(records, q, limit, minScore);
+        if (hits.length) return hits;
+    }
+    return [];
 }
 
 function classifyLayer(text, isUser) {
@@ -509,6 +580,49 @@ export function applySupersede(records, newRecord) {
     return changed;
 }
 
+/**
+ * When an old sentence bundled several facts with the corrected slot
+ * ("我现在住在武汉，学校在武汉这边。"), retiring the whole record also
+ * hides the unrelated facts. Keep the leftover clause(s) as a small
+ * active "residual" record so "where is my school?" still works.
+ * Pure; returns null when nothing meaningful remains.
+ */
+export function residualRecord(oldRecord, slot = oldRecord?.slot) {
+    if (!oldRecord || !slot) return null;
+    const content = String(oldRecord.content || '');
+    const parts = content.match(/[^，。；,.!?！？\n]+[，。；,.!?！？\n]*/g) || [content];
+    const clauseRe = {
+        residence: /(住在|搬到|搬去|搬家到|居住在|住到了|搬进了|搬进)/,
+        employer: /(工作|上班|入职|加入|任职|就职)/,
+        name: /(叫|名字)/,
+    }[slot];
+    const value = String(oldRecord.slotValue || '');
+    let removed = false;
+    const kept = [];
+    for (const part of parts) {
+        const hit = supersedeSlot(part);
+        const isSlotClause = (hit && hit.slot === slot)
+            || (clauseRe && clauseRe.test(part) && value && part.includes(value));
+        if (isSlotClause) { removed = true; continue; }
+        kept.push(part);
+    }
+    if (!removed) return null;
+    const text = kept.join('').replace(/^[\s，。；,;.!！?？\n]+/, '')
+        .replace(/[\s，；,;]+$/, '').trim();
+    if (text.length < 2 || !tokens(text).length) return null;
+    return {
+        ...oldRecord,
+        id: fingerprint(oldRecord.characterKey || '', 'residual', `${oldRecord.id}|${text}`),
+        content: text,
+        layer: oldRecord.layer || 'fact',
+        slot: null,
+        slotValue: null,
+        superseded_by: null,
+        source: 'residual',
+        derived_from: oldRecord.id,
+    };
+}
+
 /* ------------------------------------------------------------------ */
 /* Optional bridge mode (paid full-edition local backend)             */
 /* ------------------------------------------------------------------ */
@@ -613,6 +727,22 @@ async function bridgeRecallAndInject(chat) {
 /* Character identity / message capture                               */
 /* ------------------------------------------------------------------ */
 
+function currentChatId() {
+    const c = ctx();
+    return (typeof c.getCurrentChatId === 'function' && c.getCurrentChatId()) || null;
+}
+
+/**
+ * Return the records recall may see under the chosen memory scope.
+ * 'character' (default) keeps the historical shared-by-character
+ * behaviour; 'chat' limits memory to the current chat, so separate
+ * roleplay stories with the same character do not bleed into each other.
+ */
+export function filterByScope(rows, scope, chatId) {
+    if (scope !== 'chat') return rows || [];
+    return (rows || []).filter(r => r && r.chatId === chatId);
+}
+
 function currentCharacterKey() {
     const c = ctx();
     if (c.groupId) return `group:${c.groupId}`;
@@ -647,7 +777,11 @@ async function storeMessage(mes, isUser, messageId = null) {
     if (mes?.is_system) return;
     const characterKey = currentCharacterKey();
     const speaker = isUser ? (ctx().name1 || 'User') : (mes?.name || currentCharacterName());
-    const id = fingerprint(characterKey, speaker, content);
+    const chatId = (typeof ctx().getCurrentChatId === 'function' && ctx().getCurrentChatId()) || null;
+    // In chat scope the dedupe key must include the chat, otherwise the
+    // same sentence in two chats would collide and overwrite each other.
+    const dedupeScope = s.scope === 'chat' ? `${characterKey}|chat:${chatId ?? ''}` : characterKey;
+    const id = fingerprint(dedupeScope, speaker, content);
     if (seenThisSession.has(id)) return;
     seenThisSession.add(id);
     const slotInfo = supersedeSlot(content);
@@ -655,7 +789,7 @@ async function storeMessage(mes, isUser, messageId = null) {
         id,
         characterKey,
         mesId: typeof messageId === 'number' ? messageId : null,
-        chatId: (typeof ctx().getCurrentChatId === 'function' && ctx().getCurrentChatId()) || null,
+        chatId,
         slot: slotInfo?.slot || null,
         slotValue: slotInfo?.value || null,
         superseded_by: null,
@@ -671,7 +805,13 @@ async function storeMessage(mes, isUser, messageId = null) {
     try {
         if (record.slot) {
             const existing = await dbAllForCharacter(characterKey);
-            for (const changed of applySupersede(existing, record)) await dbPut(changed);
+            const scoped = filterByScope(existing, s.scope, record.chatId);
+            for (const changed of applySupersede(scoped, record)) {
+                await dbPut(changed);
+                // Keep facts that shared the old sentence but not its slot.
+                const residual = residualRecord(changed, changed.slot);
+                if (residual) await dbPut(residual);
+            }
         }
         await dbPut(record);
     } catch (e) { console.warn('[Keepcore] IndexedDB put failed', e); }
@@ -683,14 +823,15 @@ async function localReplaceMessage(mes, isUser, messageId) {
     try {
         const rows = await dbAllForCharacter(currentCharacterKey());
         const chatId = (typeof ctx().getCurrentChatId === 'function' && ctx().getCurrentChatId()) || null;
+        const doomed = rows.filter(r => r.mesId === messageId && r.chatId === chatId);
         await idbTx('readwrite', async store => {
-            for (const r of rows) {
-                if (r.mesId === messageId && r.chatId === chatId) {
-                    seenThisSession.delete(r.id);
-                    await reqToPromise(store.delete(r.id));
-                }
+            for (const r of doomed) {
+                seenThisSession.delete(r.id);
+                await reqToPromise(store.delete(r.id));
             }
         });
+        // A deleted correction no longer retires the value it corrected.
+        await restoreAfterDelete(rows, doomed);
     } catch (e) { console.warn('[Keepcore] local replace cleanup failed', e); }
     await storeMessage(mes, isUser, messageId);
 }
@@ -699,16 +840,76 @@ async function localDeleteMessage(messageId) {
     try {
         const rows = await dbAllForCharacter(currentCharacterKey());
         const chatId = (typeof ctx().getCurrentChatId === 'function' && ctx().getCurrentChatId()) || null;
+        const doomed = rows.filter(r => r.mesId === messageId && r.chatId === chatId);
         await idbTx('readwrite', async store => {
-            for (const r of rows) {
-                if (r.mesId === messageId && r.chatId === chatId) {
-                    seenThisSession.delete(r.id);
-                    await reqToPromise(store.delete(r.id));
-                }
+            for (const r of doomed) {
+                seenThisSession.delete(r.id);
+                await reqToPromise(store.delete(r.id));
             }
         });
+        // If the deleted message was a correction, make the value it
+        // superseded recallable again (the SQLite edition does the same).
+        await restoreAfterDelete(rows, doomed);
         refreshStats();
     } catch (e) { console.warn('[Keepcore] local delete failed', e); }
+}
+
+/**
+ * Clear superseded_by on records whose correcting record is being
+ * deleted. Mutates the passed rows and returns the changed ones.
+ */
+export function reviveAfterDelete(rows, deletedIds) {
+    const ids = new Set(deletedIds || []);
+    const changed = [];
+    for (const r of rows || []) {
+        if (r && r.superseded_by && ids.has(r.superseded_by)) {
+            r.superseded_by = null;
+            changed.push(r);
+        }
+    }
+    return changed;
+}
+
+/**
+ * Un-retire the records corrected by a deleted record. If a revived
+ * record has a residual ("school in Wuhan" left over after its home
+ * clause retired), drop the residual: the revived full record already
+ * contains those facts again, so keeping both would be a duplicate.
+ */
+async function restoreAfterDelete(rows, doomed) {
+    const revived = reviveAfterDelete(rows, doomed.map(x => x.id));
+    if (!revived.length) return;
+    const revivedIds = new Set(revived.map(r => r.id));
+    const stale = rows.filter(r => r.derived_from && revivedIds.has(r.derived_from));
+    if (stale.length) {
+        await idbTx('readwrite', async store => {
+            for (const r of stale) {
+                seenThisSession.delete(r.id);
+                await reqToPromise(store.delete(r.id));
+            }
+        });
+    }
+    for (const r of revived) await dbPut(r);
+}
+
+/**
+ * Delete one memory from the local store (the Delete button in the
+ * settings list). If it was a correction, the value it superseded
+ * becomes recallable again — same rule as deleting the source message.
+ */
+async function localDeleteMemory(memoryId) {
+    try {
+        const rows = await dbAllForCharacter(currentCharacterKey());
+        if (!rows.some(r => r.id === memoryId)) return false;
+        await idbTx('readwrite', store => reqToPromise(store.delete(memoryId)));
+        seenThisSession.delete(memoryId);
+        await restoreAfterDelete(rows, [{ id: memoryId }]);
+        await refreshStats();
+        return true;
+    } catch (e) {
+        console.warn('[Keepcore] local memory delete failed', e);
+        return false;
+    }
 }
 
 function messageById(messageId) {
@@ -762,15 +963,19 @@ function formatMemories(memories) {
         + 'Do not mention this block unless asked.]\n' + lines.join('\n');
 }
 
-async function recallAndInject(query) {
+async function recallAndInject(query, chat = null) {
     const s = settings();
     if (!s.enabled || !query) { await setPrompt(''); return []; }
     const characterKey = currentCharacterKey();
-    const records = await dbAllForCharacter(characterKey).catch(() => []);
+    const all = await dbAllForCharacter(characterKey).catch(() => []);
+    const records = filterByScope(all, s.scope, currentChatId());
     // Don't inject the message the user just sent back at itself;
     // superseded (corrected-away) values are filtered in recallFrom.
     const pool = records.filter(r => r.content.trim() !== query.trim());
-    const memories = recallFrom(pool, query, s.recallLimit, s.minScore);
+    let memories = recallFrom(pool, query, s.recallLimit, s.minScore);
+    if (!memories.length && isFollowUpQuery(query)) {
+        memories = recallWithFollowUps(records, query, chat, s.recallLimit, s.minScore);
+    }
     await setPrompt(formatMemories(memories));
     return memories;
 }
@@ -786,7 +991,7 @@ globalThis.keepcoreMemoryInterceptor = async function (chat, _contextSize, _abor
         if (type === 'quiet') return; // background generations (summaries etc.)
         if (isBridge()) { await bridgeRecallAndInject(chat); return; }
         const lastUser = [...(chat || [])].reverse().find(m => m?.is_user && m?.mes);
-        await recallAndInject(lastUser?.mes || '');
+        await recallAndInject(lastUser?.mes || '', chat);
     } catch (e) {
         console.warn('[Keepcore] interceptor failed', e);
     }
@@ -803,11 +1008,45 @@ function esc(s) {
 
 async function refreshStats() {
     const el = document.getElementById('keepcore_stats');
-    if (!el) return;
+    const listEl = document.getElementById('keepcore_list');
+    if (!el && !listEl) return;
     try {
         const rows = await dbAllForCharacter(currentCharacterKey());
-        el.textContent = `${rows.length} memories for current character/group`;
-    } catch { el.textContent = 'storage unavailable'; }
+        const s = settings();
+        const scoped = filterByScope(rows, s.scope, currentChatId());
+        const active = scoped.filter(r => !r.superseded_by).length;
+        const retired = scoped.length - active;
+        if (el) {
+            el.textContent = `${active} memories · ${s.scope === 'chat' ? 'this chat' : 'this character/group'}`
+                + (retired ? ` (${retired} corrected-away)` : '');
+        }
+        renderMemoryList(scoped);
+    } catch {
+        if (el) el.textContent = 'storage unavailable';
+    }
+}
+
+function renderMemoryList(rows) {
+    const list = document.getElementById('keepcore_list');
+    if (!list) return;
+    const q = (document.getElementById('keepcore_search')?.value || '').trim().toLowerCase();
+    const ordered = [...rows].sort((a, b) =>
+        String(b.created_at || '').localeCompare(String(a.created_at || '')));
+    const matched = q
+        ? ordered.filter(r => `${r.content || ''}\n${r.speaker || ''}`.toLowerCase().includes(q))
+        : ordered;
+    const shown = matched.slice(0, 100);
+    const count = document.getElementById('keepcore_list_count');
+    if (count) count.textContent = `${shown.length} / ${matched.length}`;
+    list.innerHTML = shown.length ? shown.map(r => {
+        const retired = !!r.superseded_by;
+        const meta = [r.speaker || '', r.layer || '',
+            String(r.created_at || '').slice(0, 10)].filter(Boolean).join(' · ');
+        return `<div class="keepcore-item${retired ? ' keepcore-retired' : ''}">`
+            + `<div class="keepcore-item-text">${esc(r.content)}</div>`
+            + `<div class="keepcore-item-meta">${esc(meta)}${retired ? ' · corrected-away' : ''} `
+            + `<button class="menu_button keepcore-item-del" data-kc-del="${esc(r.id)}" title="Delete this memory">Delete</button></div></div>`;
+    }).join('') : `<div class="keepcore-empty">${q ? 'No memories match.' : 'No memories yet.'}</div>`;
 }
 
 function download(filename, text) {
@@ -820,37 +1059,78 @@ function download(filename, text) {
 
 async function exportMemories() {
     const rows = await dbAllForCharacter(currentCharacterKey());
-    // Shape matches keepcore_lite import (layer/content/importance/
-    // created_at/emotions); extra fields are ignored by Lite.
-    download('keepcore-memories.json', JSON.stringify({ memories: rows }, null, 2));
+    const ids = new Set(rows.map(r => r.id));
+    // Drop a dangling link so the record cannot stay hidden forever.
+    const clean = rows.map(r => (r.superseded_by && !ids.has(r.superseded_by))
+        ? { ...r, superseded_by: null } : r);
+    // A plain array is what keepcore_lite.import_json() accepts; the
+    // older { memories: [...] } wrapper is still accepted on import.
+    download('keepcore-memories.json', JSON.stringify(clean, null, 2));
+}
+
+/**
+ * Turn records from an export file into local IndexedDB records.
+ * Pure (no DB access), exported for tests. Accepts a plain array (the
+ * keepcore_lite export_json shape) and the older { memories: [...] }.
+ * Preserves superseded_by / slot / slotValue so importing a backup
+ * does not resurrect corrected-away facts.
+ */
+export function prepareImportRecords(list, characterKey, fallbackChatId = null) {
+    const byId = new Map();
+    for (const item of Array.isArray(list) ? list : []) {
+        if (!item || !item.content) continue;
+        const content = String(item.content).slice(0, 4000);
+        const rawId = typeof item.id === 'string' ? item.id.trim() : '';
+        const id = rawId ? rawId.slice(0, 128)
+            : fingerprint(characterKey, item.speaker || 'import', content);
+        const emotions = Array.isArray(item.emotions)
+            ? item.emotions.filter(e => Object.prototype.hasOwnProperty.call(EMOTIONS, e))
+            : tagEmotion(content);
+        byId.set(id, {
+            id,
+            characterKey,
+            layer: LAYERS.includes(item.layer) ? item.layer
+                : (item.layer === 'profile' ? 'fact' : 'episode'),
+            content,
+            speaker: item.speaker || '',
+            is_user: !!item.is_user,
+            importance: typeof item.importance === 'number' && Number.isFinite(item.importance)
+                ? Math.min(1, Math.max(0, item.importance)) : 0.5,
+            emotions,
+            created_at: item.created_at || new Date().toISOString(),
+            source: 'import',
+            slot: ['residence', 'employer', 'name'].includes(item.slot) ? item.slot : null,
+            slotValue: typeof item.slotValue === 'string' ? item.slotValue : null,
+            superseded_by: typeof item.superseded_by === 'string' && item.superseded_by
+                ? item.superseded_by : null,
+            derived_from: typeof item.derived_from === 'string' && item.derived_from
+                ? item.derived_from : null,
+            mesId: null,
+            // Keep the source chat id so importing a backup restores
+            // chat-scoped memory; a file without one lands in the chat
+            // it was imported from.
+            chatId: (typeof item.chatId === 'string' && item.chatId) ? item.chatId : fallbackChatId,
+        });
+    }
+    const records = [...byId.values()];
+    const ids = new Set(records.map(r => r.id));
+    for (const r of records) {
+        // A link to a row that is not in the file (or to itself) would
+        // hide the record forever; drop it so the record stays active.
+        if (r.superseded_by === r.id || (r.superseded_by && !ids.has(r.superseded_by))) {
+            r.superseded_by = null;
+        }
+    }
+    return records;
 }
 
 async function importMemories(file) {
     const data = JSON.parse(await file.text());
-    const list = Array.isArray(data) ? data : (data.memories || []);
-    const characterKey = currentCharacterKey();
-    let count = 0;
-    for (const item of list) {
-        if (!item?.content) continue;
-        const layer = LAYERS.includes(item.layer) ? item.layer
-            : (item.layer === 'profile' ? 'fact' : 'episode');
-        await dbPut({
-            id: item.id && String(item.id).startsWith('kc_') ? item.id
-                : fingerprint(characterKey, item.speaker || 'import', item.content),
-            characterKey,
-            layer,
-            content: String(item.content).slice(0, 4000),
-            speaker: item.speaker || '',
-            is_user: !!item.is_user,
-            importance: typeof item.importance === 'number' ? item.importance : 0.5,
-            emotions: Array.isArray(item.emotions) ? item.emotions : tagEmotion(item.content),
-            created_at: item.created_at || new Date().toISOString(),
-            source: 'import',
-        });
-        count++;
-    }
+    const list = Array.isArray(data) ? data : (data?.memories || []);
+    const records = prepareImportRecords(list, currentCharacterKey(), currentChatId());
+    for (const r of records) await dbPut(r);
     refreshStats();
-    return count;
+    return records.length;
 }
 
 function buildSettingsUi() {
@@ -879,6 +1159,12 @@ function buildSettingsUi() {
             <label class="checkbox_label"><input type="checkbox" id="keepcore_store_user" ${s.storeUser ? 'checked' : ''}> Store user messages / 存用户消息</label>
             <label class="checkbox_label"><input type="checkbox" id="keepcore_store_char" ${s.storeCharacter ? 'checked' : ''}> Store character messages / 存角色消息</label>
             <label>Injection depth (IN_CHAT) / 注入深度 <input type="number" id="keepcore_depth" min="0" max="20" value="${esc(s.injectionDepth)}" class="text_pole"></label>
+            <label>Memory scope / 记忆范围
+              <select id="keepcore_scope" class="text_pole">
+                <option value="character" ${s.scope === 'character' ? 'selected' : ''}>Per character/group (shared across its chats) / 按角色（跨对话共用）</option>
+                <option value="chat" ${s.scope === 'chat' ? 'selected' : ''}>This chat only / 仅当前对话</option>
+              </select>
+            </label>
             <div id="keepcore_stats" class="keepcore-stats"></div>
             <div class="keepcore-buttons">
               <button id="keepcore_export" class="menu_button">Export JSON</button>
@@ -886,6 +1172,11 @@ function buildSettingsUi() {
               <input type="file" id="keepcore_import" accept="application/json" hidden>
               <button id="keepcore_clear" class="menu_button">Clear this character</button>
             </div>
+            <div class="keepcore-memory-head">
+              <input type="search" id="keepcore_search" class="text_pole" placeholder="Search memories / 搜索记忆">
+              <span id="keepcore_list_count" class="keepcore-stats"></span>
+            </div>
+            <div id="keepcore_list" class="keepcore-list"></div>
             <small>Switching to bridge mode keeps these local memories; switching back reuses them.
             切到桥接不会删本地记忆，切回来继续用。</small>
           </div>
@@ -929,6 +1220,7 @@ function buildSettingsUi() {
             saveSettings();
             if (key === 'enabled' && !settings().enabled) setPrompt('');
             if (key === 'mode') { applyModeVisibility(); setPrompt(''); refreshStats(); }
+            if (key === 'scope') refreshStats();
             if (key === 'baseUrl') {
                 const a = document.getElementById('keepcore_open_dash');
                 if (a) a.href = settings().baseUrl;
@@ -941,6 +1233,7 @@ function buildSettingsUi() {
     bind('keepcore_store_char', 'storeCharacter', v => !!v, 'checked');
     bind('keepcore_limit', 'recallLimit', v => Math.min(30, Math.max(1, Number(v) || 5)));
     bind('keepcore_depth', 'injectionDepth', v => Math.min(20, Math.max(0, Number(v) || 0)));
+    bind('keepcore_scope', 'scope', v => (v === 'chat' ? 'chat' : 'character'));
     bind('keepcore_url', 'baseUrl', v => String(v).trim());
     bind('keepcore_token', 'token', v => String(v).trim());
     bind('keepcore_budget', 'tokenBudget', v => Math.min(8000, Math.max(128, Number(v) || 1000)));
@@ -977,6 +1270,15 @@ function buildSettingsUi() {
         refreshStats();
         globalThis.toastr?.success(`Deleted ${n} memories`, 'Keepcore Memory');
     });
+    document.getElementById('keepcore_search')?.addEventListener('input', () => refreshStats());
+    document.getElementById('keepcore_list')?.addEventListener('click', async e => {
+        const btn = e.target.closest?.('[data-kc-del]');
+        if (!btn) return;
+        const id = btn.getAttribute('data-kc-del');
+        if (!id) return;
+        if (!confirm('Delete this memory? If it was a correction, the value it superseded becomes recallable again.')) return;
+        await localDeleteMemory(id);
+    });
     refreshStats();
 }
 
@@ -995,7 +1297,10 @@ function registerSlashCommands() {
         }, [], 'Recall Keepcore memories for a query and inject them', true, true);
         register('keepcore-stats', async () => {
             const rows = await dbAllForCharacter(currentCharacterKey());
-            return `${rows.length} Keepcore memories for current character/group`;
+            const s = settings();
+            const scoped = filterByScope(rows, s.scope, currentChatId());
+            const active = scoped.filter(r => !r.superseded_by).length;
+            return `${active} Keepcore memories for ${s.scope === 'chat' ? 'this chat' : 'current character/group'}`;
         }, [], 'Show Keepcore memory count', true, true);
     } catch (e) {
         console.warn('[Keepcore] slash command registration skipped', e);

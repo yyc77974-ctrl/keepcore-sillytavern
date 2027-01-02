@@ -12,7 +12,11 @@ You moved last week; it still asks about the old place.
 - **No cross-person leaks**: your friend in Guangzhou never becomes *you* in Guangzhou.
 - **No evidence, no injection**: nothing clearly matches, nothing is forced into the prompt.
 
-Free by default: no server, no account, no API key. Data stays in your browser, isolated per character.
+Free by default: no server, no account, no API key. Data stays in your browser.
+In Settings you can search, inspect and delete single memories, and choose the memory
+scope. New installs default to **this chat only**; an updated install keeps the older
+per-character/group sharing until you switch it in Settings. Bare follow-ups
+("continue", "and then?") reuse earlier user messages for recall.
 
 ## Install (free, 1 minute)
 
@@ -23,7 +27,7 @@ Free by default: no server, no account, no API key. Data stays in your browser, 
 
 ## Tested
 
-200-round-scale long chat, 20 memory questions (corrections / cross-person / unrelated), v1.8.1 in a real SillyTavern: **17/20**.
+200-round-scale long chat, 20 memory questions (corrections / cross-person / unrelated). v1.8.1 scored **17/20** in a real SillyTavern; v1.8.5 re-ran the same card in a real SillyTavern 1.20.2 (injection-level grading, no LLM judge): **20/20**. The same card also scores 20/20 in an offline injection replay (`tests/pressure-card.test.mjs`).
 Questions and judging are public in the [memory pressure test](docs/memory-pressure-test.md) — run the same card on any extension.
 
 ## Optional upgrade: bridge mode (paid full edition)
@@ -36,13 +40,19 @@ the full-edition backend is sold separately.
 
 ## Known limits
 
-- Recall is lexical, not semantic; heavy paraphrases can miss (pressure-test Q13).
-- Empty-on-no-match is best-effort, not a guarantee; word collisions can mis-recall (Q15).
+- Recall is lexical, not semantic; heavy paraphrases can miss.
+- Empty-on-no-match is best-effort, not a guarantee; word collisions can mis-recall.
+- The 20/20 is one fixed 20-question card (real SillyTavern, injection-level grading, no LLM judge); other phrasings or datasets can still miss.
 - Storage lives in one browser profile; export JSON before switching machines.
-- An early 0.1.0 build scored 19/20; current 1.8.1 score is the 17/20 above.
+- New installs default to per-chat memory. Upgraded installs keep per-character sharing until you switch **Memory scope → This chat only**.
+- Score history: early 0.1.0 19/20; v1.8.1 real-ST 17/20; v1.8.5 real-ST 20/20 (same card).
 
 ## License
 
 Extension code: MIT. Optional full-edition backend: separate commercial license.
 
-1.8.1: correction-supersede recognises natural phrasings. 1.8.0: free local default, bridge optional.
+1.8.5: recall fixes for the three missed pressure-card questions — colour words like 橘 in 橘猫 match a question about 颜色, very long questions that only share a generic fragment (量子计算机 vs 计算机专业) stay gated out, and correcting one clause of a multi-fact sentence keeps the other clause as an active residual (学校在武汉 survives the move to 北京). Real-ST re-run 20/20 (also offline replay 20/20). 1.8.4: new installs default to per-chat memory (upgraded installs keep per-character sharing), bare follow-ups reuse earlier user messages for recall. 1.8.3: settings-page memory list (search / single delete), Memory scope setting (per character/group or this chat only), import restores chatId. 1.8.2: lossless export/import (correction state and slots survive), deleting/editing the correcting message un-retires the old value again, export is a plain Lite-compatible JSON array, plus `node --test` regression tests in `tests/`. 1.8.1: correction-supersede recognises natural phrasings. 1.8.0: free local default, bridge optional.
+
+## Tests
+
+`node --test` (Node 20+, no dependencies) runs the pure-function regression tests in `tests/`.
