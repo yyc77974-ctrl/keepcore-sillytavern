@@ -2,72 +2,47 @@
 
 [中文说明](README.zh-CN.md)
 
-Long chats make characters forget, mix up personas, and attribute your
-friend's address to you. This extension is built to fix exactly that —
-and it is **free by default**: install it, chat, done. No server, no
-account, no purchase, no API key.
+200 messages in, your character thinks your friend's address is yours.
+You moved last week; it still asks about the old place.
+
+**Corrections retire old facts. Every memory keeps its source. Nobody gets mixed up.**
+
+- **Corrections supersede**: say "I moved, now I live in Beijing" and the old address retires instead of resurfacing.
+- **Provenance**: every memory keeps the original wording — who said it, when.
+- **No cross-person leaks**: your friend in Guangzhou never becomes *you* in Guangzhou.
+- **No evidence, no injection**: nothing clearly matches, nothing is forced into the prompt.
+
+Free by default: no server, no account, no API key. Data stays in your browser, isolated per character.
 
 ## Install (free, 1 minute)
 
 1. In SillyTavern, open **Extensions → Install extension** and paste:
    `https://github.com/yyc77974-ctrl/keepcore-sillytavern`
-2. Reload SillyTavern and check the **Keepcore Memory** drawer is enabled.
-3. Just chat. Memories are stored automatically and injected before
-   generation when relevant.
+2. Reload and check **Keepcore Memory** is enabled.
+3. Just chat. Memories store and inject automatically.
 
-## Free local mode (default)
+## Tested
 
-- **Data stays in your browser** (IndexedDB), isolated per character
-  or group. Nothing is sent anywhere.
-- Bilingual lexical recall (Chinese + English): newer statements
-  outrank older ones, and a clear correction ("I moved to Shenzhen")
-  retires the old value ("I live in Beijing") instead of recalling both.
-- Another person's facts don't leak into first-person answers — your
-  friend living in Guangzhou won't become *you* living in Guangzhou.
-- When nothing clearly matches, nothing is injected instead of
-  forcing a wrong memory into the prompt.
-- Basic emotion tags, export/import JSON, clear-per-character.
-
-Honest limits of the free mode: recall is lexical, not semantic —
-heavy paraphrases can miss; storage lives in one browser profile, so
-export JSON if you switch machines; very large stores add a small
-per-generation delay.
+200-round-scale long chat, 20 memory questions (corrections / cross-person / unrelated), v1.8.1 in a real SillyTavern: **17/20**.
+Questions and judging are public in the [memory pressure test](docs/memory-pressure-test.md) — run the same card on any extension.
 
 ## Optional upgrade: bridge mode (paid full edition)
 
-If you own the **Keepcore Memory full edition** (separate one-time
-purchase, USD 4.99; current version 1.7.7, 1280 tests), switch
-**Mode → Bridge** in the extension drawer, start the backend you run
-locally (default `http://127.0.0.1:8765`, one-click
-`start_keepcore_st.bat` in the full-edition package), paste its token,
-and click **Test Connection**.
+Owners of the Keepcore Memory full edition (one-time USD 4.99, current 1.7.7)
+can switch Mode → Bridge to a local backend for SQLite hard isolation,
+swipe/edit/delete rollback, pinned canon, and optional LLM extraction.
+The free mode never requires it. Disclosure: extension is free MIT;
+the full-edition backend is sold separately.
 
-Bridge mode adds hard character/chat/branch isolation in a local
-SQLite store, swipe/edit/delete rollback, pinned canon that never
-decays, and optional LLM fact extraction through an endpoint **you**
-configure (off by default; when enabled, turn text is sent to that
-endpoint). Switching modes never deletes your free local memories —
-switch back and they are still there. Existing bridge users keep
-their saved URL/token and stay in bridge mode after updating.
+## Known limits
 
-Disclosure: this extension is free and MIT-licensed. The full-edition
-backend it can optionally connect to is sold separately under a
-commercial license. You never need it to use the free mode.
-
-## Testing notes
-
-The free local logic was tested earlier in a real SillyTavern 1.20.2
-install with the built-in Seraphina character over 200 rounds: 19 of
-20 memory questions answered correctly (95%). One honest miss: a
-fear-of-thunder fact came back as fear of the dark. That test was the
-earlier standalone free build (0.1.0); the merged 1.8.x build keeps
-that logic and adds mode switching, verified by automated tests —
-it has not yet been re-run through a full 200-round live session.
+- Recall is lexical, not semantic; heavy paraphrases can miss (pressure-test Q13).
+- Empty-on-no-match is best-effort, not a guarantee; word collisions can mis-recall (Q15).
+- Storage lives in one browser profile; export JSON before switching machines.
+- An early 0.1.0 build scored 19/20; current 1.8.1 score is the 17/20 above.
 
 ## License
 
-Extension code: MIT. The optional Keepcore Memory full-edition
-backend is sold under a separate commercial license.
+Extension code: MIT. Optional full-edition backend: separate commercial license.
 
-Version 1.8.1: correction-supersede now recognises natural phrasings ("I moved, now I live in X") so stale residence/employer/name values retire correctly. 1.8.0 merged build — free local mode is the default,
-full-edition bridge is an optional upgrade in settings.
+1.8.1: correction-supersede recognises natural phrasings. 1.8.0: free local default, bridge optional.
