@@ -423,19 +423,73 @@ async function dbClearAll() {
  * Shenzhen" must not answer Beijing). Other people's facts,
  * hypotheticals and multi-value preferences never auto-supersede.
  */
+const OTHER_SUBJECT = /(朋友|同事|同学|邻居|室友|房东|老板|老师|妈妈|爸爸|哥哥|姐姐|弟弟|妹妹|他|她|他们|她们)/;
+const SLOT_STOP_VALUES = /^(哪里|哪儿|哪|什么|谁|这边|那边|家里|学校|宿舍)$/;
+
+function cleanSlotValue(v) {
+    return String(v || '').trim().replace(/(了|这边|那边|附近)$/, '').trim();
+}
+
+/**
+ * Clause-aware first-person check for a slot verb inside one clause.
+ * Accepts: 我…住在X with only filler words between (我搬家了，现在住在X),
+ * and bare clauses (搬家了，住在X了 / 现在住在X) when an earlier clause
+ * established first person, or the message starts bare with no other
+ * person mentioned. Rejects other people's facts and negations.
+ */
+function firstPersonClause(clause, verbIndex, seenFirstPerson, isFirstClause, wholeText) {
+    const before = clause.slice(0, verbIndex);
+    if (/(不|没|未|别)$/.test(before.trim()) || /(不住|没住|不在|不叫|没在)$/.test(before.trim())) return false;
+    if (/我|自己/.test(before)) {
+        // Between 我 and the verb only filler may appear; a named other
+        // person there ("我朋友小王住在广州") is not about the speaker.
+        const between = before.slice(Math.max(before.lastIndexOf('我'), before.lastIndexOf('自己')) + 1);
+        if (OTHER_SUBJECT.test(between)) return false;
+        if (/^[\s，。；、]*(?:搬家了|搬了家|换地方了|换工作了|改名了|现在|目前|已经|刚|最近|上个月|上周|就|也|是|的|新家|入职了?|在)*[\s，。；、]*$/.test(between)) return true;
+        return false;
+    }
+    // Bare clause: must start (after time adverbs) at the verb.
+    if (!/^\s*(?:现在|目前|已经|刚|最近|又)?\s*$/.test(before) && !/^\s*(?:又|刚|最近|已经)?(?:搬家了|搬了家|换工作了|改名了)[\s，。；、]*(?:现在|目前|已经)?\s*$/.test(before)) return false;
+    if (seenFirstPerson) return true;
+    // Message-initial bare statement counts as self only when no other
+    // person is mentioned anywhere in the message.
+    return isFirstClause && !OTHER_SUBJECT.test(wholeText);
+}
+
 export function supersedeSlot(text) {
     const t = String(text || '');
     if (/(如果|假如|假设|要是|if i (?:moved|move|lived))/i.test(t)) return null;
-    let m = /(?:我|自己)(?:上个月|上周|最近|刚|现在|目前|已经)?(?:住在|搬到|搬去|搬家到|居住在|现在住在?)\s*([^\s，。；,.、]{2,20})/.exec(t)
-        || /\bi (?:now )?(?:live in|moved to)\s+([A-Za-z][A-Za-z .'-]{1,30})/i.exec(t);
-    if (m) return { slot: 'residence', value: m[1].trim() };
-    m = /我(?:现在|目前)?在([^\s，。；,.、]{2,20}?)(?:工作|上班)/.exec(t)
-        || /我(?:刚|已经)?入职了?\s*([^\s，。；,.、]{2,20})/.exec(t)
-        || /\bi (?:now )?work at\s+([A-Za-z][A-Za-z0-9 .&'-]{1,30})/i.exec(t);
-    if (m) return { slot: 'employer', value: m[1].trim() };
-    m = /我叫\s*([^\s，。；,.、]{2,12})/.exec(t)
-        || /\bmy name is\s+([A-Za-z][A-Za-z .'-]{1,30})/i.exec(t);
-    if (m) return { slot: 'name', value: m[1].trim() };
+    let m = /\bi (?:now )?(?:live in|moved to)\s+([A-Za-z][A-Za-z .'-]{1,30})/i.exec(t);
+    if (m) return { slot: 'residence', value: cleanSlotValue(m[1]) };
+    m = /\bi (?:now )?work at\s+([A-Za-z][A-Za-z0-9 .&'-]{1,30})/i.exec(t);
+    if (m) return { slot: 'employer', value: cleanSlotValue(m[1]) };
+    m = /\bmy name is\s+([A-Za-z][A-Za-z .'-]{1,30})/i.exec(t);
+    if (m) return { slot: 'name', value: cleanSlotValue(m[1]) };
+
+    const clauses = t.split(/[，。；,.、\n]+/).map(c => c.trim()).filter(Boolean);
+    let seenFirstPerson = false;
+    for (let i = 0; i < clauses.length; i++) {
+        const clause = clauses[i];
+        const checks = [
+            { slot: 'residence', re: /(住在|搬到|搬去|搬家到|居住在|住到了|搬进了|搬进)\s*([^\s，。；,.、？?]{2,20})/ },
+            { slot: 'employer', re: /(?<!现)在([^\s，。；,.、？?]{2,20}?)(?:工作|上班)/ },
+            { slot: 'employer', re: /(入职了?|去了|跳槽到|换到)\s*([^\s，。；,.、？?]{2,20})/ },
+            { slot: 'name', re: /(叫|改叫|改名为)\s*([^\s，。；,.、？?]{2,12})/ },
+        ];
+        for (const { slot, re } of checks) {
+            const hit = re.exec(clause);
+            if (!hit) continue;
+            const value = cleanSlotValue(hit[2] ?? hit[1]);
+            if (!value || SLOT_STOP_VALUES.test(value) || /哪里|什么/.test(value)) continue;
+            if (slot === 'name' && /^(我|你|他|她)/.test(value)) continue;
+            if (slot === 'employer' && /^(哪里|哪儿|什么)/.test(value)) continue;
+            if (firstPersonClause(clause, hit.index, seenFirstPerson, i === 0, t)) {
+                return { slot, value };
+            }
+        }
+        if (/我|自己/.test(clause) && !OTHER_SUBJECT.test(clause.replace(/我|自己/g, ''))) seenFirstPerson = true;
+        else if (/(?:搬家了|搬了家|换工作了|改名了)/.test(clause) && !OTHER_SUBJECT.test(clause) && !/^[一-鿿]{2,4}(?:搬家了|换工作了|改名了)/.test(clause.replace(/^(又|刚|最近|已经|现在|目前)+/, ''))) seenFirstPerson = true;
+    }
     return null;
 }
 

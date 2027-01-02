@@ -60,7 +60,7 @@ The free local logic was tested earlier in a real SillyTavern 1.20.2
 install with the built-in Seraphina character over 200 rounds: 19 of
 20 memory questions answered correctly (95%). One honest miss: a
 fear-of-thunder fact came back as fear of the dark. That test was the
-earlier standalone free build (0.1.0); the merged 1.8.0 build keeps
+earlier standalone free build (0.1.0); the merged 1.8.x build keeps
 that logic and adds mode switching, verified by automated tests —
 it has not yet been re-run through a full 200-round live session.
 
@@ -69,5 +69,5 @@ it has not yet been re-run through a full 200-round live session.
 Extension code: MIT. The optional Keepcore Memory full-edition
 backend is sold under a separate commercial license.
 
-Version 1.8.0: merged build — free local mode is now the default,
+Version 1.8.1: correction-supersede now recognises natural phrasings ("I moved, now I live in X") so stale residence/employer/name values retire correctly. 1.8.0 merged build — free local mode is the default,
 full-edition bridge is an optional upgrade in settings.
