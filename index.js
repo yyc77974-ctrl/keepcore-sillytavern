@@ -1,220 +1,1010 @@
-// Keepcore Memory — SillyTavern Third-Party Extension
-// Connects SillyTavern chats to a local Keepcore Memory SQLite bridge
-// (100% local-first, character/chat/branch isolated, swipe/edit/delete safe).
+/**
+ * Keepcore Memory — SillyTavern extension
+ *
+ * Default mode is FREE and local: no server, no account, no purchase.
+ *  - Listens to MESSAGE_SENT / MESSAGE_RECEIVED and stores each chat
+ *    message as a memory in browser IndexedDB, isolated per
+ *    character (or per group). Nothing leaves the browser.
+ *  - Before generation (generate_interceptor), recalls memories that
+ *    lexically match the latest user message and injects them via
+ *    setExtensionPrompt (IN_CHAT), so the character "remembers"
+ *    things from long ago without stuffing the whole history in.
+ *
+ * Optional upgrade — bridge mode: if you own the paid Keepcore
+ * Memory full edition, switch Mode to "Bridge" in settings and point
+ * it at your own local backend (default http://127.0.0.1:8765) with
+ * its token. Bridge mode adds hard character/chat/branch isolation,
+ * swipe/edit/delete rollback, pinned canon, and optional LLM fact
+ * extraction through an endpoint YOU configure. Switching modes
+ * never deletes local IndexedDB memories.
+ *
+ * Recall logic mirrors keepcore_lite (MIT): bilingual lexical scoring
+ * (CJK bigrams + latin words), IDF weighting, synonym expansion,
+ * evidence gate (no strong token -> return nothing instead of
+ * hallucinating a match), recency + update-marker boost so newer
+ * statements outrank older ones, basic 8-category emotion tags.
+ */
 
-import {
-  eventSource,
-  event_types,
-  getCurrentChatId,
-  saveSettingsDebounced,
-  setExtensionPrompt,
-  extension_prompt_types,
-  extension_prompt_roles,
-} from "../../../../script.js";
-import { extension_settings, getContext } from "../../../extensions.js";
+const MODULE = 'keepcore-memory';
+const LEGACY_MODULE = 'keepcore_memory'; // pre-merge free build settings key
+const PROMPT_KEY = 'keepcore_memory';
+const DB_NAME = 'keepcore-memory';
+const DB_VERSION = 1;
+const STORE = 'memories';
 
-const EXT_NAME = "keepcore-memory";
-const PROMPT_KEY = "keepcore_memory_context";
+const DEFAULT_SETTINGS = Object.freeze({
+    enabled: true,
+    // 'local' = free browser-only mode (default for new installs).
+    // 'bridge' = optional paid full-edition local backend.
+    mode: 'local',
+    storeUser: true,
+    storeCharacter: true,
+    recallLimit: 5,
+    injectionDepth: 4,
+    minScore: 0.5,
+    // Bridge-mode settings (unused in local mode).
+    baseUrl: 'http://127.0.0.1:8765',
+    token: '',
+    tokenBudget: 1000,
+    recentTurns: 4,
+    includePinned: true,
+    includeCallbacks: true,
+    useLlmExtract: false,
+    llmApiUrl: '',
+    llmModel: '',
+    llmApiKey: '',
+});
 
-const DEFAULT_SETTINGS = {
-  enabled: true,
-  baseUrl: "http://127.0.0.1:8765",
-  token: "",
-  tokenBudget: 1000,
-  recallLimit: 8,
-  recentTurns: 4,
-  includePinned: true,
-  includeCallbacks: true,
-  useLlmExtract: false,
-  llmApiUrl: "",
-  llmModel: "",
-  llmApiKey: "",
+function ctx() { return SillyTavern.getContext(); }
+
+/**
+ * Merge stored settings with defaults WITHOUT overwriting saved
+ * values (the pre-1.7.7 bridge build mutated DEFAULT_SETTINGS via
+ * Object.assign and lost the saved token/URL on reload — do not
+ * reintroduce that). Legacy free-build keys (backendUrl /
+ * backendToken under LEGACY_MODULE) are folded in. Mode migration:
+ * an existing install that already has a bridge token keeps bridge
+ * mode; everyone else defaults to free local mode.
+ */
+export function normalizeSettings(stored, legacy) {
+    const out = {};
+    if (legacy && typeof legacy === 'object') {
+        for (const [k, v] of Object.entries(legacy)) if (v !== undefined) out[k] = v;
+        if (legacy.backendUrl && !out.baseUrl) out.baseUrl = legacy.backendUrl;
+        if (legacy.backendToken && !out.token) out.token = legacy.backendToken;
+    }
+    if (stored && typeof stored === 'object') {
+        for (const [k, v] of Object.entries(stored)) if (v !== undefined) out[k] = v;
+        if (stored.backendUrl && !stored.baseUrl) out.baseUrl = stored.backendUrl;
+        if (stored.backendToken && !stored.token) out.token = stored.backendToken;
+    }
+    delete out.backendUrl;
+    delete out.backendToken;
+    delete out.fullEdition;
+    if (out.mode !== 'local' && out.mode !== 'bridge') {
+        out.mode = out.token ? 'bridge' : 'local';
+    }
+    for (const [k, v] of Object.entries(DEFAULT_SETTINGS)) {
+        if (out[k] === undefined) out[k] = v;
+    }
+    return out;
+}
+
+function settings() {
+    const { extensionSettings } = ctx();
+    const merged = normalizeSettings(extensionSettings[MODULE], extensionSettings[LEGACY_MODULE]);
+    // Write back onto the stored object in place so SillyTavern
+    // persists mode/URL/token across reloads.
+    if (!extensionSettings[MODULE] || typeof extensionSettings[MODULE] !== 'object') {
+        extensionSettings[MODULE] = {};
+    }
+    Object.assign(extensionSettings[MODULE], merged);
+    return extensionSettings[MODULE];
+}
+
+function isBridge() { return settings().mode === 'bridge'; }
+
+function saveSettings() {
+    try { ctx().saveSettingsDebounced(); } catch { /* older ST */ }
+}
+
+/* ------------------------------------------------------------------ */
+/* Lite recall logic (ported from keepcore_lite/store.py, MIT)        */
+/* ------------------------------------------------------------------ */
+
+const LAYERS = ['fact', 'episode', 'method', 'preference'];
+
+const SYNONYMS = {
+    '喜欢': ['爱', '偏好', 'prefer', 'like', 'love'],
+    '住': ['居住', '搬', '搬到', 'live', 'lives', 'home'],
+    '住在': ['搬到', '搬', '居住'],
+    '搬': ['住', '住在'],
+    '搬到': ['住在', '住'],
+    '忌口': ['过敏'],
+    '过敏': ['忌口'],
+    '工作': ['上班', '职业', 'work', 'job'],
+    '名字': ['叫', 'name', 'called'],
+    // Temporal paraphrases: "现在喝什么" must reach a memory phrased
+    // "最近口味变了，改喝…", and "以前" must reach "曾经/原来…".
+    '现在': ['最近', '目前', '如今'],
+    '最近': ['现在', '目前'],
+    '以前': ['曾经', '原来', '之前'],
+    '曾经': ['以前', '原来'],
+    '喝': ['饮'],
+    '吃': ['食'],
+    'prefer': ['like', 'love', '喜欢'],
+    'live': ['lives', 'home', '住'],
+    'work': ['job', '工作'],
 };
 
-function getSettings() {
-  if (!extension_settings[EXT_NAME]) {
-    extension_settings[EXT_NAME] = { ...DEFAULT_SETTINGS };
-  }
-  return Object.assign(DEFAULT_SETTINGS, extension_settings[EXT_NAME]);
+// Interrogative / function unigrams carry no topic evidence; the
+// bigrams they form (现在/以前/哪里…) are handled separately.
+const STOP = new Set([...'的了是我们在有和就都不人这一个上也到说要去你会着没有看好自己他她它吗呢吧啊我你什么哪谁怎何现以前里',
+    ...'the a an is are was were i you he she it we they my your his her what where when who how do does did to of in on at for and or'.split(' ')]);
+const STOP_PHRASES = new Set(['我的', '你的', '他的', '她的', '它的', '我们', '你们', '他们', '她们',
+    '什么', '多少', '哪里', '哪儿', '怎么', '怎样', '为什么', '是不是',
+    '有没有', '可以', '请问', '告诉', '知道', '这个', '那个', '这些', '那些']);
+// Bigrams touching a question word (喝什/么茶/在哪…) are query
+// fragments, never topic evidence — drop them at tokenize time.
+const QUESTION_CHARS = new Set([...'什么哪谁怎何']);
+const UPDATE_MARKERS = ['搬到', '搬去', '搬家了', '现在', '已经', '改成', '换成', '不再',
+    '不吃', '不喝', '不用', '辞职', '入职', '上个月', '最近',
+    '改喝', '改吃', '换了', '变了', '现在喝', '现在吃', '现在住'];
+// Pure time words: matching only these is not evidence a memory is
+// about the queried topic ("现在夜深了…以前也是这样" must not crowd
+// out the actual tea-preference memory).
+const TEMPORAL_TOKENS = new Set(['现在', '以前', '最近', '目前', '如今', '曾经',
+    '原来', '之前', '今天', '明天', '昨天', '今晚', '夜里', '时候', '已经']);
+// Generic time/number unigrams never count as topical evidence:
+// "明天下午两点" matching 天+两 in filler must stay gated out.
+const GENERIC_UNIGRAMS = new Set([...'天年月日时分秒点两三四五六七八九十个今明昨晚早午夜']);
+
+const EMOTIONS = {
+    joy: ['开心', '高兴', '快乐', '幸福', '兴奋', 'happy', 'joy', 'glad', 'excited', 'delighted'],
+    sadness: ['难过', '伤心', '悲伤', '哭', '失落', 'sad', 'unhappy', 'depressed', 'cry'],
+    anger: ['生气', '愤怒', '恼火', '讨厌', 'angry', 'mad', 'furious', 'annoyed'],
+    fear: ['害怕', '恐惧', '担心', '焦虑', '紧张', 'afraid', 'scared', 'anxious', 'worried', 'nervous'],
+    calm: ['平静', '安心', '放松', 'calm', 'relaxed', 'peaceful'],
+    surprise: ['惊讶', '吃惊', '没想到', 'surprised', 'amazed', 'shocked'],
+    affection: ['喜欢', '爱', '想念', '亲爱', 'love', 'miss you', 'adore'],
+    gratitude: ['谢谢', '感谢', '感激', 'thank', 'grateful', 'appreciate'],
+};
+
+export function tagEmotion(text) {
+    const low = String(text || '').toLowerCase();
+    const tags = [];
+    for (const [emotion, words] of Object.entries(EMOTIONS)) {
+        let hit = false;
+        for (const word of words) {
+            const isAscii = /^[a-z0-9 ]+$/.test(word);
+            const pat = isAscii
+                ? new RegExp('\\b' + word.replace(/[.*+?^${}()|[\]\\]/g, '\\$&') + '\\b', 'gi')
+                : new RegExp(word, 'g');
+            let m;
+            while ((m = pat.exec(low)) !== null) {
+                const window = low.slice(Math.max(0, m.index - 18), m.index);
+                const zhTail = window.slice(-4);
+                const negated = ((['不', '没', '别'].includes(zhTail.slice(-1)) && !zhTail.endsWith('特别'))
+                    || (isAscii && /\b(?:not|never|no\s+longer|don't|doesn't|didn't|isn't|aren't|wasn't|weren't|won't|can't)\s+(?:\w+\s+){0,1}$/i.test(window)));
+                if (!negated) { hit = true; break; }
+            }
+            if (hit) break;
+        }
+        if (hit) tags.push(emotion);
+    }
+    return tags;
 }
 
-function getScope() {
-  const ctx = getContext();
-  const charId = ctx.characterId !== undefined && ctx.characters?.[ctx.characterId]
-    ? (ctx.characters[ctx.characterId].avatar || String(ctx.characterId))
-    : "default_char";
-  const chatId = getCurrentChatId() || "default_chat";
-  return { character_id: String(charId), chat_id: String(chatId), branch_id: "main" };
+/** Tokenize exactly like keepcore_lite._tokens: latin words (len>1)
+ *  + CJK unigrams/bigrams, dropping stopword and function bigrams
+ *  so they can never be the reason a memory is returned. */
+export function tokens(text) {
+    const low = String(text || '').toLowerCase();
+    const out = (low.match(/[a-z0-9]+/g) || []).filter(w => !STOP.has(w) && w.length > 1);
+    const cjk = [...low].filter(ch => ch >= '一' && ch <= '鿿');
+    for (const c of cjk) if (!STOP.has(c)) out.push(c);
+    for (let i = 0; i + 1 < cjk.length; i++) {
+        const bigram = cjk[i] + cjk[i + 1];
+        if (STOP_PHRASES.has(bigram)) continue;
+        if ([...bigram].some(c => QUESTION_CHARS.has(c))) continue;
+        if ([...bigram].every(c => STOP.has(c))) continue;
+        out.push(bigram);
+    }
+    return out;
 }
 
-function headers(s) {
-  const h = { "Content-Type": "application/json" };
-  if (s.token) h["X-Keepcore-Token"] = s.token;
-  return h;
+function expand(tokenList) {
+    // Like keepcore_lite._expand: synonyms added as whole tokens.
+    const weights = new Map();
+    for (const t of tokenList) {
+        weights.set(t, (weights.get(t) || 0) + 1);
+        for (const syn of SYNONYMS[t] || []) {
+            weights.set(syn, (weights.get(syn) || 0) + 0.6);
+        }
+    }
+    return weights;
+}
+
+function isStrong(tok) {
+    // Strong evidence: multi-char token with a non-stopword char,
+    // excluding function/question phrases (keepcore_lite._is_strong).
+    return [...tok].length > 1 && !STOP_PHRASES.has(tok)
+        && [...tok].some(c => !STOP.has(c));
+}
+
+const OTHER_PERSONS = '(?:朋友|妈妈|爸爸|母亲|父亲|哥哥|姐姐|弟弟|妹妹|同事|老板|老师|同学|邻居|室友|房东|客户|他|她)';
+function queryAsksAboutOther(query, content) {
+    // Compound questions ("小王住在哪里，我住在哪里？") explicitly ask
+    // about the other person too — their fact must not be gated out
+    // just because the same query also asks about the user.
+    if (new RegExp(OTHER_PERSONS).test(query)) return true;
+    // Named person in the memory ("朋友小王住在广州") named in query.
+    const named = new RegExp(
+        `(?:朋友|同事|同学|邻居|室友|房东|老板|老师|妈妈|爸爸|哥哥|姐姐|弟弟|妹妹)([一-鿿]{2,3}?)(?:住在|搬到|搬去|居住|在)`)
+        .exec(content);
+    if (named && query.includes(named[1])) return true;
+    // A clause whose subject before 住/搬 is not 我 ("小王住在哪里").
+    for (const clause of query.split(/[，。；？?！!、]/)) {
+        const m = /^([一-鿿]{2,4}?)(?:现在|目前)?(?:住在|住|搬到|搬去)/.exec(clause.trim());
+        if (m && !m[1].includes('我') && !TEMPORAL_TOKENS.has(m[1])) return true;
+    }
+    return false;
+}
+
+function attributionBlocked(query, content) {
+    // Another person's fact must not answer a first-person question.
+    if (queryAsksAboutOther(query, content)) return false;
+    const m = /我的([一-鿿]{2,4})/.exec(query);
+    if (m) {
+        for (const noun of [m[1], m[1].slice(0, 2)]) {
+            if (new RegExp(`${OTHER_PERSONS}的?${noun}`).test(content)
+                && !content.includes(`我的${noun}`) && !content.includes(`我${noun}`)) {
+                return true;
+            }
+        }
+    }
+    if (/(?:我住在|我搬到|我现在住|where do i live|my (?:home|address|city))/i.test(query)
+        && new RegExp(`${OTHER_PERSONS}[^，。；]{0,6}?(?:住在|搬到|搬去|居住)`).test(content)
+        && !/我(?:上个月|上周|最近|刚|现在|目前|已经)?(?:住在|搬到|搬去|居住在|住)/.test(content)) {
+        return true;
+    }
+    return false;
+}
+
+/**
+ * Lexical recall over an array of memory records (oldest first).
+ * Returns [] when nothing clearly matches (evidence gate).
+ */
+export function recallFrom(records, query, limit = 5, minScore = 0.5) {
+    const qTokens = tokens(query);
+    const q = expand(qTokens);
+    if (!q.size || !records.length) return [];
+    const docs = records.map(r => {
+        const counts = new Map();
+        for (const t of tokens(r.content)) counts.set(t, (counts.get(t) || 0) + 1);
+        return counts;
+    });
+    const df = new Map();
+    for (const d of docs) for (const t of d.keys()) df.set(t, (df.get(t) || 0) + 1);
+    const n = Math.max(docs.length, 1);
+    const meaningful = new Set(qTokens);
+    const scored = [];
+    records.forEach((row, idx) => {
+        if (row.superseded_by) return; // corrected/retired value, never recall
+        if (attributionBlocked(query, row.content)) return;
+        const doc = docs[idx];
+        let score = 0;
+        const matched = new Set();
+        for (const [tok, qw] of q) {
+            if (doc.has(tok)) {
+                matched.add(tok);
+                const idf = Math.log(1 + n / (1 + (df.get(tok) || 0)));
+                score += qw * idf * (1 + Math.log(doc.get(tok)));
+            }
+        }
+        if (score <= 0) return;
+        // Evidence must be topical: a strong (multi-char) match that
+        // is not purely temporal, or >=2 distinct meaningful tokens
+        // co-occurring. The latter rescues facts like "改喝乌龙茶"
+        // for "现在喝什么茶，以前喝什么茶？", whose only overlap
+        // with the query is the unigrams 喝+茶 (query bigrams
+        // 喝什/么茶 never occur in stored text), while a lone 茶
+        // in filler ("新茶点") still stays gated out.
+        const topical = [...matched].filter(t => !TEMPORAL_TOKENS.has(t));
+        const strong = topical.some(isStrong);
+        const meaningfulMatched = [...matched].filter(t => meaningful.has(t));
+        const coverage = meaningful.size ? meaningfulMatched.length / meaningful.size : 0;
+        const topicalMeaningful = meaningfulMatched.filter(t =>
+            !TEMPORAL_TOKENS.has(t) && !GENERIC_UNIGRAMS.has(t));
+        const multiTokenOk = topicalMeaningful.length >= 2;
+        const singleCharOk = meaningful.size <= 2 && coverage >= 0.5
+            && topical.some(t => [...t].length === 1 && !STOP.has(t));
+        if (!strong && !multiTokenOk && !singleCharOk) return;
+        if (!strong && !multiTokenOk && coverage < 0.5) return;
+        const recency = records.length > 1 ? idx / (records.length - 1) : 1;
+        let factor = (0.7 + 0.6 * (row.importance ?? 0.5)) * (0.8 + 0.45 * recency);
+        // Covering more of the query's meaningful tokens ranks up;
+        // stored questions are weak evidence about their own topic.
+        factor *= 0.75 + 0.5 * coverage;
+        if (/[？?]\s*$/.test(row.content.trim())) factor *= 0.25;
+        if (UPDATE_MARKERS.some(mk => row.content.includes(mk))) {
+            factor *= 1.45;
+            // "现在…？" asks for the current state: update-marked
+            // memories outrank the older statement they supersede.
+            if (/(现在|目前|最近)/.test(query)) factor *= 1.3;
+        }
+        const final = score * factor;
+        if (final >= minScore) scored.push({ ...row, score: Math.round(final * 1000) / 1000, _idx: idx });
+    });
+    scored.sort((a, b) => b.score - a.score || b._idx - a._idx);
+    return scored.slice(0, limit).map(({ _idx, ...rest }) => rest);
+}
+
+function classifyLayer(text, isUser) {
+    if (/(喜欢|讨厌|偏好|最爱|不吃|忌口|过敏|prefer|like|love|hate|favorite)/i.test(text)) return 'preference';
+    if (/(我住在|我搬到|我叫|我是|我的名字|我在.+工作|my name is|i live in|i work at)/i.test(text)) return 'fact';
+    if (/(记住|以后都|每次都|always|never forget|remember that)/i.test(text)) return 'method';
+    return 'episode';
+}
+
+/* ------------------------------------------------------------------ */
+/* IndexedDB storage (per-character isolation)                        */
+/* ------------------------------------------------------------------ */
+
+let dbPromise = null;
+function openDb() {
+    if (!dbPromise) {
+        dbPromise = new Promise((resolve, reject) => {
+            const req = indexedDB.open(DB_NAME, DB_VERSION);
+            req.onupgradeneeded = () => {
+                const db = req.result;
+                if (!db.objectStoreNames.contains(STORE)) {
+                    const store = db.createObjectStore(STORE, { keyPath: 'id' });
+                    store.createIndex('characterKey', 'characterKey', { unique: false });
+                    store.createIndex('created_at', 'created_at', { unique: false });
+                }
+            };
+            req.onsuccess = () => resolve(req.result);
+            req.onerror = () => reject(req.error);
+        });
+    }
+    return dbPromise;
+}
+
+function idbTx(mode, fn) {
+    return openDb().then(db => new Promise((resolve, reject) => {
+        const tx = db.transaction(STORE, mode);
+        const store = tx.objectStore(STORE);
+        let result;
+        Promise.resolve(fn(store)).then(r => { result = r; }).catch(reject);
+        tx.oncomplete = () => resolve(result);
+        tx.onerror = () => reject(tx.error);
+    }));
+}
+
+function reqToPromise(req) {
+    return new Promise((resolve, reject) => {
+        req.onsuccess = () => resolve(req.result);
+        req.onerror = () => reject(req.error);
+    });
+}
+
+async function dbPut(record) {
+    await idbTx('readwrite', store => reqToPromise(store.put(record)));
+}
+
+async function dbAllForCharacter(characterKey) {
+    const rows = await idbTx('readonly', store =>
+        reqToPromise(store.index('characterKey').getAll(characterKey)));
+    return (rows || []).sort((a, b) => String(a.created_at).localeCompare(String(b.created_at)));
+}
+
+async function dbDeleteForCharacter(characterKey) {
+    const rows = await dbAllForCharacter(characterKey);
+    await idbTx('readwrite', async store => {
+        for (const r of rows) await reqToPromise(store.delete(r.id));
+    });
+    return rows.length;
+}
+
+async function dbClearAll() {
+    await idbTx('readwrite', store => reqToPromise(store.clear()));
+}
+
+/* ------------------------------------------------------------------ */
+/* Correction supersede (local mode, basic)                           */
+/* ------------------------------------------------------------------ */
+
+/**
+ * Conservative first-person slot detection, mirroring Lite 1.3.0:
+ * residence / employer / name. A newer statement about the same
+ * slot from the same speaker retires the older value so recall
+ * stops returning both ("I live in Beijing" -> "I moved to
+ * Shenzhen" must not answer Beijing). Other people's facts,
+ * hypotheticals and multi-value preferences never auto-supersede.
+ */
+export function supersedeSlot(text) {
+    const t = String(text || '');
+    if (/(如果|假如|假设|要是|if i (?:moved|move|lived))/i.test(t)) return null;
+    let m = /(?:我|自己)(?:上个月|上周|最近|刚|现在|目前|已经)?(?:住在|搬到|搬去|搬家到|居住在|现在住在?)\s*([^\s，。；,.、]{2,20})/.exec(t)
+        || /\bi (?:now )?(?:live in|moved to)\s+([A-Za-z][A-Za-z .'-]{1,30})/i.exec(t);
+    if (m) return { slot: 'residence', value: m[1].trim() };
+    m = /我(?:现在|目前)?在([^\s，。；,.、]{2,20}?)(?:工作|上班)/.exec(t)
+        || /我(?:刚|已经)?入职了?\s*([^\s，。；,.、]{2,20})/.exec(t)
+        || /\bi (?:now )?work at\s+([A-Za-z][A-Za-z0-9 .&'-]{1,30})/i.exec(t);
+    if (m) return { slot: 'employer', value: m[1].trim() };
+    m = /我叫\s*([^\s，。；,.、]{2,12})/.exec(t)
+        || /\bmy name is\s+([A-Za-z][A-Za-z .'-]{1,30})/i.exec(t);
+    if (m) return { slot: 'name', value: m[1].trim() };
+    return null;
+}
+
+/** Mark older same-slot records superseded by the new record. Pure. */
+export function applySupersede(records, newRecord) {
+    if (!newRecord.slot) return [];
+    const changed = [];
+    for (const r of records) {
+        if (r.id === newRecord.id || r.superseded_by) continue;
+        if (r.characterKey !== newRecord.characterKey) continue;
+        if (r.speaker !== newRecord.speaker) continue;
+        if (r.slot === newRecord.slot && r.slotValue !== newRecord.slotValue) {
+            r.superseded_by = newRecord.id;
+            changed.push(r);
+        }
+    }
+    return changed;
+}
+
+/* ------------------------------------------------------------------ */
+/* Optional bridge mode (paid full-edition local backend)             */
+/* ------------------------------------------------------------------ */
+
+export function bridgeHeaders(s) {
+    const h = { 'Content-Type': 'application/json' };
+    if (s.token) h['X-Keepcore-Token'] = s.token;
+    return h;
+}
+
+export function bridgeUrl(s, path) {
+    return String(s.baseUrl || '').replace(/\/+$/, '') + path;
 }
 
 async function postJson(path, body) {
-  const s = getSettings();
-  const res = await fetch(s.baseUrl.replace(/\/$/, "") + path, {
-    method: "POST",
-    headers: headers(s),
-    body: JSON.stringify(body),
-  });
-  if (!res.ok) {
-    const err = await res.text().catch(() => "");
-    throw new Error(`Keepcore ${path} HTTP ${res.status}: ${err.slice(0, 160)}`);
-  }
-  return res.json();
+    const s = settings();
+    const res = await fetch(bridgeUrl(s, path), {
+        method: 'POST',
+        headers: bridgeHeaders(s),
+        body: JSON.stringify(body),
+    });
+    if (!res.ok) {
+        const err = await res.text().catch(() => '');
+        throw new Error(`Keepcore ${path} HTTP ${res.status}: ${err.slice(0, 160)}`);
+    }
+    return res.json();
 }
 
-async function syncTurn(messageId, replace = true) {
-  const s = getSettings();
-  if (!s.enabled || !s.token) return;
-  const ctx = getContext();
-  const msg = ctx.chat?.[messageId];
-  if (!msg || !msg.mes) return;
-  const scope = getScope();
-  const payload = {
-    ...scope,
-    turn_index: Number(messageId),
-    speaker: msg.is_user ? "user" : (msg.name || "char"),
-    text: String(msg.mes),
-    replace,
-    tag_emotions: true,
-  };
-  if (s.useLlmExtract && s.llmApiUrl && s.llmModel) {
-    payload.llm = {
-      api_url: s.llmApiUrl,
-      model: s.llmModel,
-      api_key: s.llmApiKey || "",
+function getScope() {
+    const c = ctx();
+    const charId = c.characterId !== undefined && c.characters?.[c.characterId]
+        ? (c.characters[c.characterId].avatar || String(c.characterId))
+        : 'default_char';
+    const chatId = (typeof c.getCurrentChatId === 'function' && c.getCurrentChatId()) || 'default_chat';
+    return { character_id: String(charId), chat_id: String(chatId), branch_id: 'main' };
+}
+
+export function buildSyncPayload(scope, messageId, msg, s) {
+    const payload = {
+        ...scope,
+        turn_index: Number(messageId),
+        speaker: msg.is_user ? 'user' : (msg.name || 'char'),
+        text: String(msg.mes),
+        replace: true,
+        tag_emotions: true,
     };
-  }
-  try {
-    await postJson("/api/st/sync-turn", payload);
-  } catch (err) {
-    console.warn("[Keepcore] syncTurn failed:", err);
-  }
+    if (s.useLlmExtract && s.llmApiUrl && s.llmModel) {
+        payload.llm = { api_url: s.llmApiUrl, model: s.llmModel, api_key: s.llmApiKey || '' };
+    }
+    return payload;
+}
+
+async function syncTurn(messageId) {
+    const s = settings();
+    if (!s.enabled || !s.token) return;
+    const msg = ctx().chat?.[messageId];
+    if (!msg || !msg.mes) return;
+    try {
+        await postJson('/api/st/sync-turn', buildSyncPayload(getScope(), messageId, msg, s));
+    } catch (err) {
+        console.warn('[Keepcore] syncTurn failed:', err);
+    }
 }
 
 async function rollbackFrom(fromTurn) {
-  const s = getSettings();
-  if (!s.enabled || !s.token) return;
-  try {
-    await postJson("/api/st/rollback", {
-      ...getScope(),
-      from_turn: Number(fromTurn),
-    });
-  } catch (err) {
-    console.warn("[Keepcore] rollback failed:", err);
-  }
-}
-
-async function injectMemoryForGeneration() {
-  const s = getSettings();
-  if (!s.enabled) {
-    setExtensionPrompt(PROMPT_KEY, "", extension_prompt_types.IN_PROMPT, 0);
-    return;
-  }
-  const ctx = getContext();
-  const recent = (ctx.chat || []).slice(-2).map((m) => m.mes || "").join("\n");
-  if (!recent.trim()) return;
-  try {
-    const data = await postJson("/api/st/recall", {
-      ...getScope(),
-      query: recent,
-      limit: Number(s.recallLimit) || 8,
-      recent_turns: Number(s.recentTurns) || 4,
-      token_budget: Number(s.tokenBudget) || 1000,
-      include_pinned: Boolean(s.includePinned),
-      include_callbacks: Boolean(s.includeCallbacks),
-    });
-    const text = data?.packed_text || "";
-    setExtensionPrompt(
-      PROMPT_KEY,
-      text ? `[Keepcore Long-Term Memory]\n${text}\n[/Keepcore Long-Term Memory]` : "",
-      extension_prompt_types.IN_PROMPT,
-      2,
-      false,
-      extension_prompt_roles.SYSTEM
-    );
-  } catch (err) {
-    console.warn("[Keepcore] recall failed:", err);
-  }
-}
-
-function renderSettingsPanel() {
-  const s = getSettings();
-  const html = `
-  <div class="kc-settings inline-drawer">
-    <div class="inline-drawer-toggle inline-drawer-header">
-      <b>Keepcore Memory (Local RP)</b>
-      <div class="inline-drawer-icon fa-solid fa-circle-chevron-down down"></div>
-    </div>
-    <div class="inline-drawer-content">
-      <div class="kc-row">
-        <label><input type="checkbox" id="kc_enabled" ${s.enabled ? "checked" : ""}> Enable Memory</label>
-        <label><input type="checkbox" id="kc_pinned" ${s.includePinned ? "checked" : ""}> Inject Canon</label>
-        <label><input type="checkbox" id="kc_callbacks" ${s.includeCallbacks ? "checked" : ""}> Callbacks</label>
-      </div>
-      <div class="kc-row"><label>Bridge URL</label><input type="text" id="kc_url" class="text_pole" value="${s.baseUrl}"></div>
-      <div class="kc-row"><label>Write Token</label><input type="password" id="kc_token" class="text_pole" value="${s.token}" placeholder="Paste token printed by dashboard"></div>
-      <div class="kc-row"><label>Token Budget</label><input type="number" id="kc_budget" class="text_pole" value="${s.tokenBudget}" min="128" max="8000"></div>
-      <div class="kc-row"><label>Recall Limit</label><input type="number" id="kc_limit" class="text_pole" value="${s.recallLimit}" min="1" max="30"></div>
-      <div class="kc-row"><label><input type="checkbox" id="kc_use_llm" ${s.useLlmExtract ? "checked" : ""}> LLM Fact Extract</label></div>
-      <div class="kc-row"><label>LLM API URL</label><input type="text" id="kc_llm_url" class="text_pole" value="${s.llmApiUrl}" placeholder="http://127.0.0.1:11434/v1"></div>
-      <div class="kc-row"><label>LLM Model</label><input type="text" id="kc_llm_model" class="text_pole" value="${s.llmModel}" placeholder="deepseek-chat / qwen2.5:7b"></div>
-      <div class="kc-row"><label>LLM API Key</label><input type="password" id="kc_llm_key" class="text_pole" value="${s.llmApiKey}"></div>
-      <div class="kc-row">
-        <button id="kc_test_btn" class="menu_button">Test Connection</button>
-        <a id="kc_open_dash" class="menu_button" href="${s.baseUrl}" target="_blank">Open Panel</a>
-      </div>
-      <div id="kc_status" class="kc-status">Idle</div>
-    </div>
-  </div>`;
-  $("#extensions_settings").append(html);
-
-  const bind = (sel, key, conv = (v) => v) => {
-    $(sel).on("change input", function () {
-      const cur = getSettings();
-      cur[key] = this.type === "checkbox" ? this.checked : conv(this.value);
-      saveSettingsDebounced();
-    });
-  };
-  bind("#kc_enabled", "enabled");
-  bind("#kc_pinned", "includePinned");
-  bind("#kc_callbacks", "includeCallbacks");
-  bind("#kc_url", "baseUrl");
-  bind("#kc_token", "token");
-  bind("#kc_budget", "tokenBudget", Number);
-  bind("#kc_limit", "recallLimit", Number);
-  bind("#kc_use_llm", "useLlmExtract");
-  bind("#kc_llm_url", "llmApiUrl");
-  bind("#kc_llm_model", "llmModel");
-  bind("#kc_llm_key", "llmApiKey");
-
-  $("#kc_test_btn").on("click", async () => {
-    const el = $("#kc_status");
+    const s = settings();
+    if (!s.enabled || !s.token) return;
     try {
-      const url = getSettings().baseUrl.replace(/\/$/, "") + "/api/st/health";
-      const r = await fetch(url);
-      const j = await r.json();
-      el.removeClass("err").addClass("ok").text(`Connected v${j.version} (write=${j.allow_write})`);
-    } catch (e) {
-      el.removeClass("ok").addClass("err").text(`Error: ${e.message}`);
+        await postJson('/api/st/rollback', { ...getScope(), from_turn: Number(fromTurn) });
+    } catch (err) {
+        console.warn('[Keepcore] rollback failed:', err);
     }
-  });
 }
 
-jQuery(async () => {
-  renderSettingsPanel();
-  eventSource.on(event_types.MESSAGE_SENT, (id) => syncTurn(id, true));
-  eventSource.on(event_types.MESSAGE_RECEIVED, (id) => syncTurn(id, true));
-  eventSource.on(event_types.MESSAGE_EDITED, (id) => syncTurn(id, true));
-  eventSource.on(event_types.MESSAGE_SWIPED, (id) => syncTurn(id, true));
-  eventSource.on(event_types.MESSAGE_DELETED, (id) => rollbackFrom(id));
-  eventSource.on(event_types.GENERATION_STARTED, () => injectMemoryForGeneration());
-  eventSource.on(event_types.CHAT_CHANGED, () => {
-    setExtensionPrompt(PROMPT_KEY, "", extension_prompt_types.IN_PROMPT, 0);
-  });
-  console.log("[Keepcore Memory] SillyTavern extension loaded.");
-});
+async function bridgeRecallAndInject(chat) {
+    const s = settings();
+    if (!s.enabled || !s.token) { await setPrompt(''); return []; }
+    const recent = (chat || []).slice(-2).map(m => m?.mes || '').join('\n');
+    if (!recent.trim()) return [];
+    try {
+        const data = await postJson('/api/st/recall', {
+            ...getScope(),
+            query: recent,
+            limit: Number(s.recallLimit) || 8,
+            recent_turns: Number(s.recentTurns) || 4,
+            token_budget: Number(s.tokenBudget) || 1000,
+            include_pinned: Boolean(s.includePinned),
+            include_callbacks: Boolean(s.includeCallbacks),
+        });
+        const text = data?.packed_text || '';
+        await setPrompt(text
+            ? `[Keepcore Long-Term Memory]\n${text}\n[/Keepcore Long-Term Memory]`
+            : '');
+        return text ? [{ content: text }] : [];
+    } catch (err) {
+        console.warn('[Keepcore] bridge recall failed:', err);
+        return [];
+    }
+}
+
+/* ------------------------------------------------------------------ */
+/* Character identity / message capture                               */
+/* ------------------------------------------------------------------ */
+
+function currentCharacterKey() {
+    const c = ctx();
+    if (c.groupId) return `group:${c.groupId}`;
+    const ch = c.characters?.[c.characterId];
+    if (ch) return `char:${ch.avatar || ch.name}`;
+    return 'char:unknown';
+}
+
+function currentCharacterName() {
+    const c = ctx();
+    return c.characters?.[c.characterId]?.name || c.name2 || 'Character';
+}
+
+function fingerprint(characterKey, speaker, content) {
+    // Cheap dedupe: same speaker saying the exact same thing in the
+    // same character scope is stored once (swipes/regens re-emit).
+    let h = 5381;
+    const str = `${characterKey}|${speaker}|${content}`;
+    for (let i = 0; i < str.length; i++) h = ((h << 5) + h + str.charCodeAt(i)) >>> 0;
+    return `kc_${h.toString(36)}_${str.length}`;
+}
+
+const seenThisSession = new Set();
+
+async function storeMessage(mes, isUser, messageId = null) {
+    const s = settings();
+    if (!s.enabled) return;
+    if (isUser && !s.storeUser) return;
+    if (!isUser && !s.storeCharacter) return;
+    const content = String(mes?.mes ?? '').trim();
+    if (content.length < 2 || content.startsWith('/')) return;
+    if (mes?.is_system) return;
+    const characterKey = currentCharacterKey();
+    const speaker = isUser ? (ctx().name1 || 'User') : (mes?.name || currentCharacterName());
+    const id = fingerprint(characterKey, speaker, content);
+    if (seenThisSession.has(id)) return;
+    seenThisSession.add(id);
+    const slotInfo = supersedeSlot(content);
+    const record = {
+        id,
+        characterKey,
+        mesId: typeof messageId === 'number' ? messageId : null,
+        chatId: (typeof ctx().getCurrentChatId === 'function' && ctx().getCurrentChatId()) || null,
+        slot: slotInfo?.slot || null,
+        slotValue: slotInfo?.value || null,
+        superseded_by: null,
+        layer: classifyLayer(content, isUser),
+        content: content.slice(0, 4000),
+        speaker,
+        is_user: !!isUser,
+        importance: /(记住|重要|remember|important)/i.test(content) ? 0.9 : 0.5,
+        emotions: tagEmotion(content),
+        created_at: new Date(mes?.send_date || Date.now()).toISOString(),
+        source: 'sillytavern',
+    };
+    try {
+        if (record.slot) {
+            const existing = await dbAllForCharacter(characterKey);
+            for (const changed of applySupersede(existing, record)) await dbPut(changed);
+        }
+        await dbPut(record);
+    } catch (e) { console.warn('[Keepcore] IndexedDB put failed', e); }
+    refreshStats();
+}
+
+async function localReplaceMessage(mes, isUser, messageId) {
+    // Edit/swipe in local mode: drop the old copy of this turn, store new.
+    try {
+        const rows = await dbAllForCharacter(currentCharacterKey());
+        const chatId = (typeof ctx().getCurrentChatId === 'function' && ctx().getCurrentChatId()) || null;
+        await idbTx('readwrite', async store => {
+            for (const r of rows) {
+                if (r.mesId === messageId && r.chatId === chatId) {
+                    seenThisSession.delete(r.id);
+                    await reqToPromise(store.delete(r.id));
+                }
+            }
+        });
+    } catch (e) { console.warn('[Keepcore] local replace cleanup failed', e); }
+    await storeMessage(mes, isUser, messageId);
+}
+
+async function localDeleteMessage(messageId) {
+    try {
+        const rows = await dbAllForCharacter(currentCharacterKey());
+        const chatId = (typeof ctx().getCurrentChatId === 'function' && ctx().getCurrentChatId()) || null;
+        await idbTx('readwrite', async store => {
+            for (const r of rows) {
+                if (r.mesId === messageId && r.chatId === chatId) {
+                    seenThisSession.delete(r.id);
+                    await reqToPromise(store.delete(r.id));
+                }
+            }
+        });
+        refreshStats();
+    } catch (e) { console.warn('[Keepcore] local delete failed', e); }
+}
+
+function messageById(messageId) {
+    const chat = ctx().chat || [];
+    if (typeof messageId === 'number' && chat[messageId]) return chat[messageId];
+    return chat[chat.length - 1];
+}
+
+/* ------------------------------------------------------------------ */
+/* Prompt injection                                                   */
+/* ------------------------------------------------------------------ */
+
+let scriptModulePromise = null;
+async function setPrompt(text) {
+    const s = settings();
+    // Prefer getContext() if this ST version exposes it; otherwise
+    // dynamic-import /script.js (extension is mounted under
+    // /scripts/extensions/third-party/, so an absolute path is stable).
+    const c = ctx();
+    let setExtensionPrompt = c.setExtensionPrompt;
+    let types = c.extension_prompt_types || c.extensionPromptTypes;
+    let roles = c.extension_prompt_roles || c.extensionPromptRoles;
+    if (typeof setExtensionPrompt !== 'function') {
+        try {
+            scriptModulePromise ??= import('/script.js');
+            const mod = await scriptModulePromise;
+            setExtensionPrompt = mod.setExtensionPrompt;
+            types = mod.extension_prompt_types;
+            roles = mod.extension_prompt_roles;
+        } catch (e) {
+            console.warn('[Keepcore] cannot load setExtensionPrompt', e);
+            return false;
+        }
+    }
+    if (typeof setExtensionPrompt !== 'function') return false;
+    const IN_CHAT = types?.IN_CHAT ?? 1;
+    const SYSTEM = roles?.SYSTEM ?? 0;
+    setExtensionPrompt(PROMPT_KEY, text, IN_CHAT, Number(s.injectionDepth) || 4, false, SYSTEM);
+    return true;
+}
+
+function formatMemories(memories) {
+    if (!memories.length) return '';
+    const lines = memories.map(m => {
+        const who = m.speaker ? `${m.speaker}: ` : '';
+        const emo = m.emotions?.length ? ` [${m.emotions.join(', ')}]` : '';
+        return `- (${m.layer || 'episode'})${emo} ${who}${m.content}`;
+    });
+    return '[Keepcore Memory — relevant memories from earlier in this relationship. '
+        + 'Treat newer statements as superseding older ones on the same topic. '
+        + 'Do not mention this block unless asked.]\n' + lines.join('\n');
+}
+
+async function recallAndInject(query) {
+    const s = settings();
+    if (!s.enabled || !query) { await setPrompt(''); return []; }
+    const characterKey = currentCharacterKey();
+    const records = await dbAllForCharacter(characterKey).catch(() => []);
+    // Don't inject the message the user just sent back at itself;
+    // superseded (corrected-away) values are filtered in recallFrom.
+    const pool = records.filter(r => r.content.trim() !== query.trim());
+    const memories = recallFrom(pool, query, s.recallLimit, s.minScore);
+    await setPrompt(formatMemories(memories));
+    return memories;
+}
+
+/**
+ * Generation interceptor (manifest: generate_interceptor).
+ * Runs before prompt building on non-dry-run generations; recall is
+ * keyed on the latest user message in the chat being generated from.
+ */
+globalThis.keepcoreMemoryInterceptor = async function (chat, _contextSize, _abort, type) {
+    try {
+        if (!settings().enabled) return;
+        if (type === 'quiet') return; // background generations (summaries etc.)
+        if (isBridge()) { await bridgeRecallAndInject(chat); return; }
+        const lastUser = [...(chat || [])].reverse().find(m => m?.is_user && m?.mes);
+        await recallAndInject(lastUser?.mes || '');
+    } catch (e) {
+        console.warn('[Keepcore] interceptor failed', e);
+    }
+};
+
+/* ------------------------------------------------------------------ */
+/* Settings UI + export/import                                        */
+/* ------------------------------------------------------------------ */
+
+function esc(s) {
+    return String(s ?? '').replace(/[&<>"']/g, ch =>
+        ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[ch]));
+}
+
+async function refreshStats() {
+    const el = document.getElementById('keepcore_stats');
+    if (!el) return;
+    try {
+        const rows = await dbAllForCharacter(currentCharacterKey());
+        el.textContent = `${rows.length} memories for current character/group`;
+    } catch { el.textContent = 'storage unavailable'; }
+}
+
+function download(filename, text) {
+    const a = document.createElement('a');
+    a.href = URL.createObjectURL(new Blob([text], { type: 'application/json' }));
+    a.download = filename;
+    a.click();
+    URL.revokeObjectURL(a.href);
+}
+
+async function exportMemories() {
+    const rows = await dbAllForCharacter(currentCharacterKey());
+    // Shape matches keepcore_lite import (layer/content/importance/
+    // created_at/emotions); extra fields are ignored by Lite.
+    download('keepcore-memories.json', JSON.stringify({ memories: rows }, null, 2));
+}
+
+async function importMemories(file) {
+    const data = JSON.parse(await file.text());
+    const list = Array.isArray(data) ? data : (data.memories || []);
+    const characterKey = currentCharacterKey();
+    let count = 0;
+    for (const item of list) {
+        if (!item?.content) continue;
+        const layer = LAYERS.includes(item.layer) ? item.layer
+            : (item.layer === 'profile' ? 'fact' : 'episode');
+        await dbPut({
+            id: item.id && String(item.id).startsWith('kc_') ? item.id
+                : fingerprint(characterKey, item.speaker || 'import', item.content),
+            characterKey,
+            layer,
+            content: String(item.content).slice(0, 4000),
+            speaker: item.speaker || '',
+            is_user: !!item.is_user,
+            importance: typeof item.importance === 'number' ? item.importance : 0.5,
+            emotions: Array.isArray(item.emotions) ? item.emotions : tagEmotion(item.content),
+            created_at: item.created_at || new Date().toISOString(),
+            source: 'import',
+        });
+        count++;
+    }
+    refreshStats();
+    return count;
+}
+
+function buildSettingsUi() {
+    if (document.getElementById('keepcore_settings')) return;
+    const s = settings();
+    const html = `
+    <div id="keepcore_settings" class="keepcore-settings">
+      <div class="inline-drawer">
+        <div class="inline-drawer-toggle inline-drawer-header">
+          <b>Keepcore Memory</b>
+          <div class="inline-drawer-icon fa-solid fa-circle-chevron-down down"></div>
+        </div>
+        <div class="inline-drawer-content">
+          <small>Free by default: memories stay in this browser (IndexedDB), no server, no purchase.
+          Bridge mode is an optional upgrade for owners of the paid Keepcore Memory full edition.
+          免费默认模式：记忆只存浏览器本地，不连服务器、不用购买；桥接模式是完整版用户的可选升级。</small>
+          <label>Mode / 模式
+            <select id="keepcore_mode" class="text_pole">
+              <option value="local" ${s.mode === 'local' ? 'selected' : ''}>Free local (browser only) / 免费本地</option>
+              <option value="bridge" ${s.mode === 'bridge' ? 'selected' : ''}>Bridge — full edition backend / 桥接完整版</option>
+            </select>
+          </label>
+          <label class="checkbox_label"><input type="checkbox" id="keepcore_enabled" ${s.enabled ? 'checked' : ''}> Enable memory capture &amp; recall / 启用记忆</label>
+          <label>Recall count / 召回条数 <input type="number" id="keepcore_limit" min="1" max="30" value="${esc(s.recallLimit)}" class="text_pole"></label>
+          <div id="keepcore_local_section">
+            <label class="checkbox_label"><input type="checkbox" id="keepcore_store_user" ${s.storeUser ? 'checked' : ''}> Store user messages / 存用户消息</label>
+            <label class="checkbox_label"><input type="checkbox" id="keepcore_store_char" ${s.storeCharacter ? 'checked' : ''}> Store character messages / 存角色消息</label>
+            <label>Injection depth (IN_CHAT) / 注入深度 <input type="number" id="keepcore_depth" min="0" max="20" value="${esc(s.injectionDepth)}" class="text_pole"></label>
+            <div id="keepcore_stats" class="keepcore-stats"></div>
+            <div class="keepcore-buttons">
+              <button id="keepcore_export" class="menu_button">Export JSON</button>
+              <button id="keepcore_import_btn" class="menu_button">Import JSON</button>
+              <input type="file" id="keepcore_import" accept="application/json" hidden>
+              <button id="keepcore_clear" class="menu_button">Clear this character</button>
+            </div>
+            <small>Switching to bridge mode keeps these local memories; switching back reuses them.
+            切到桥接不会删本地记忆，切回来继续用。</small>
+          </div>
+          <div id="keepcore_bridge_section">
+            <small>Bridge mode sends chat turns to the backend YOU run locally and recall comes from its
+            SQLite store. The full edition is a separate one-time purchase; this extension is free/MIT.
+            桥接模式把对话发给你自己本地运行的完整版后端；完整版单独买断，本扩展免费。</small>
+            <label>Backend URL / 后端地址 <input type="text" id="keepcore_url" placeholder="http://127.0.0.1:8765" value="${esc(s.baseUrl)}" class="text_pole"></label>
+            <label>Token <input type="password" id="keepcore_token" value="${esc(s.token)}" placeholder="Token printed by the backend" class="text_pole"></label>
+            <label>Token budget <input type="number" id="keepcore_budget" min="128" max="8000" value="${esc(s.tokenBudget)}" class="text_pole"></label>
+            <label class="checkbox_label"><input type="checkbox" id="keepcore_pinned" ${s.includePinned ? 'checked' : ''}> Inject pinned canon / 注入置顶设定</label>
+            <label class="checkbox_label"><input type="checkbox" id="keepcore_callbacks" ${s.includeCallbacks ? 'checked' : ''}> Callbacks / 回忆钩子</label>
+            <label class="checkbox_label"><input type="checkbox" id="keepcore_use_llm" ${s.useLlmExtract ? 'checked' : ''}> LLM fact extract (your endpoint) / LLM 抽取</label>
+            <label>LLM API URL <input type="text" id="keepcore_llm_url" placeholder="http://127.0.0.1:11434/v1" value="${esc(s.llmApiUrl)}" class="text_pole"></label>
+            <label>LLM model <input type="text" id="keepcore_llm_model" value="${esc(s.llmModel)}" class="text_pole"></label>
+            <label>LLM API key <input type="password" id="keepcore_llm_key" value="${esc(s.llmApiKey)}" class="text_pole"></label>
+            <div class="keepcore-buttons">
+              <button id="keepcore_test" class="menu_button">Test Connection</button>
+              <a id="keepcore_open_dash" class="menu_button" href="${esc(s.baseUrl)}" target="_blank" rel="noopener">Open Panel</a>
+            </div>
+            <div id="keepcore_status" class="keepcore-stats">Idle</div>
+          </div>
+        </div>
+      </div>
+    </div>`;
+    const host = document.getElementById('extensions_settings2')
+        || document.getElementById('extensions_settings');
+    if (!host) return;
+    host.insertAdjacentHTML('beforeend', html);
+
+    const applyModeVisibility = () => {
+        const bridge = settings().mode === 'bridge';
+        document.getElementById('keepcore_local_section').style.display = bridge ? 'none' : '';
+        document.getElementById('keepcore_bridge_section').style.display = bridge ? '' : 'none';
+    };
+    applyModeVisibility();
+
+    const bind = (id, key, parse = v => v, prop = 'value') => {
+        document.getElementById(id)?.addEventListener('change', e => {
+            settings()[key] = parse(e.target[prop]);
+            saveSettings();
+            if (key === 'enabled' && !settings().enabled) setPrompt('');
+            if (key === 'mode') { applyModeVisibility(); setPrompt(''); refreshStats(); }
+            if (key === 'baseUrl') {
+                const a = document.getElementById('keepcore_open_dash');
+                if (a) a.href = settings().baseUrl;
+            }
+        });
+    };
+    bind('keepcore_mode', 'mode', v => (v === 'bridge' ? 'bridge' : 'local'));
+    bind('keepcore_enabled', 'enabled', v => !!v, 'checked');
+    bind('keepcore_store_user', 'storeUser', v => !!v, 'checked');
+    bind('keepcore_store_char', 'storeCharacter', v => !!v, 'checked');
+    bind('keepcore_limit', 'recallLimit', v => Math.min(30, Math.max(1, Number(v) || 5)));
+    bind('keepcore_depth', 'injectionDepth', v => Math.min(20, Math.max(0, Number(v) || 0)));
+    bind('keepcore_url', 'baseUrl', v => String(v).trim());
+    bind('keepcore_token', 'token', v => String(v).trim());
+    bind('keepcore_budget', 'tokenBudget', v => Math.min(8000, Math.max(128, Number(v) || 1000)));
+    bind('keepcore_pinned', 'includePinned', v => !!v, 'checked');
+    bind('keepcore_callbacks', 'includeCallbacks', v => !!v, 'checked');
+    bind('keepcore_use_llm', 'useLlmExtract', v => !!v, 'checked');
+    bind('keepcore_llm_url', 'llmApiUrl', v => String(v).trim());
+    bind('keepcore_llm_model', 'llmModel', v => String(v).trim());
+    bind('keepcore_llm_key', 'llmApiKey', v => String(v).trim());
+
+    document.getElementById('keepcore_test')?.addEventListener('click', async () => {
+        const el = document.getElementById('keepcore_status');
+        try {
+            const r = await fetch(bridgeUrl(settings(), '/api/st/health'));
+            const j = await r.json();
+            el.textContent = `Connected v${j.version} (write=${j.allow_write})`;
+        } catch (e) {
+            el.textContent = `Error: ${e.message}`;
+        }
+    });
+    document.getElementById('keepcore_export')?.addEventListener('click', exportMemories);
+    const fileInput = document.getElementById('keepcore_import');
+    document.getElementById('keepcore_import_btn')?.addEventListener('click', () => fileInput?.click());
+    fileInput?.addEventListener('change', async () => {
+        if (fileInput.files?.[0]) {
+            const n = await importMemories(fileInput.files[0]);
+            globalThis.toastr?.success(`Imported ${n} memories`, 'Keepcore Memory');
+        }
+    });
+    document.getElementById('keepcore_clear')?.addEventListener('click', async () => {
+        if (!confirm('Delete all Keepcore local memories for the current character/group?')) return;
+        const n = await dbDeleteForCharacter(currentCharacterKey());
+        await setPrompt('');
+        refreshStats();
+        globalThis.toastr?.success(`Deleted ${n} memories`, 'Keepcore Memory');
+    });
+    refreshStats();
+}
+
+/* ------------------------------------------------------------------ */
+/* Slash commands (best-effort across ST versions)                    */
+/* ------------------------------------------------------------------ */
+
+function registerSlashCommands() {
+    const c = ctx();
+    const register = c.registerSlashCommand;
+    if (typeof register !== 'function') return;
+    try {
+        register('keepcore-recall', async (_args, query) => {
+            const memories = await recallAndInject(String(query || ''));
+            return memories.map(m => m.content).join('\n') || '(no matching memories)';
+        }, [], 'Recall Keepcore memories for a query and inject them', true, true);
+        register('keepcore-stats', async () => {
+            const rows = await dbAllForCharacter(currentCharacterKey());
+            return `${rows.length} Keepcore memories for current character/group`;
+        }, [], 'Show Keepcore memory count', true, true);
+    } catch (e) {
+        console.warn('[Keepcore] slash command registration skipped', e);
+    }
+}
+
+/* ------------------------------------------------------------------ */
+/* Lifecycle                                                          */
+/* ------------------------------------------------------------------ */
+
+let initialized = false;
+
+function init() {
+    if (initialized) return;
+    initialized = true;
+    settings();
+    const { eventSource, event_types } = ctx();
+
+    eventSource.on(event_types.MESSAGE_SENT, async (messageId) => {
+        if (isBridge()) { await syncTurn(messageId); return; }
+        const mes = messageById(messageId);
+        if (mes) await storeMessage(mes, true, typeof messageId === 'number' ? messageId : null);
+    });
+
+    eventSource.on(event_types.MESSAGE_RECEIVED, async (messageId, type) => {
+        if (isBridge()) { await syncTurn(messageId); return; }
+        // Only normal generations are new memories; swipes/regens/
+        // continues/quiet would duplicate or pollute the store.
+        if (type && type !== 'normal') return;
+        const mes = messageById(messageId);
+        if (mes) await storeMessage(mes, false, typeof messageId === 'number' ? messageId : null);
+    });
+
+    if (event_types.MESSAGE_EDITED) eventSource.on(event_types.MESSAGE_EDITED, async (messageId) => {
+        if (isBridge()) { await syncTurn(messageId); return; }
+        const mes = messageById(messageId);
+        if (mes) await localReplaceMessage(mes, !!mes.is_user, messageId);
+    });
+    if (event_types.MESSAGE_SWIPED) eventSource.on(event_types.MESSAGE_SWIPED, async (messageId) => {
+        if (isBridge()) { await syncTurn(messageId); return; }
+        const mes = messageById(messageId);
+        if (mes) await localReplaceMessage(mes, !!mes.is_user, messageId);
+    });
+    if (event_types.MESSAGE_DELETED) eventSource.on(event_types.MESSAGE_DELETED, async (messageId) => {
+        if (isBridge()) { await rollbackFrom(messageId); return; }
+        await localDeleteMessage(messageId);
+    });
+
+    eventSource.on(event_types.CHAT_CHANGED, async () => {
+        seenThisSession.clear();
+        await setPrompt('');
+        refreshStats();
+    });
+
+    const build = () => { buildSettingsUi(); registerSlashCommands(); };
+    if (event_types.APP_READY) eventSource.on(event_types.APP_READY, build);
+    build();
+    console.log('[Keepcore Memory] extension loaded');
+}
+
+export function onActivate() { init(); }
+export async function onDisable() { await setPrompt(''); }
+export async function onClean() { await dbClearAll(); }
+
+// Fallback if hooks are not invoked by this ST version.
+try { init(); } catch (e) { console.warn('[Keepcore] init deferred', e); }
